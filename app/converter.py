@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import copy
+import io
 import logging
 import os
 import re
@@ -126,6 +127,7 @@ class Conversion:
         self.src, self.opts, self.progress = Path(src), opts, progress
         self.stats = ConvertStats()
         self._prepared: dict[int, ocr.PreparedScan] = {}
+        self.ocr_geometry: dict[int, ocr.ScanGeometry] = {}     # для текстового слоя PDF
         progress(1, "Открываю документ")
         self.doc = open_pdf(src, opts.password)
         self.work = self.doc
@@ -172,7 +174,7 @@ class Conversion:
             self.progress(5 + 40 * k / len(self.ocr_todo),
                           f"Распознаю текст: страница {i + 1} из {self.doc.page_count}")
             try:
-                if ocr.ocr_replace_page(work, i, lang):   # 0 — иллюстрация, осталась картинкой
+                if ocr.ocr_replace_page(work, i, lang, geometry=self.ocr_geometry):   # 0 — иллюстрация
                     self.stats.ocr_pages += 1
                     self.ocr_done.append(i)
             except ocr.OcrError as exc:
@@ -188,6 +190,8 @@ class Conversion:
     def apply_ocr(self, i: int, hocr: bytes | str) -> None:
         """Браузер: собрать страницу из hOCR, полученного от Tesseract.js."""
         prep = self._prepared.pop(i)
+        if prep.geometry is not None:
+            self.ocr_geometry[i] = prep.geometry
         try:
             if ocr.apply_hocr(self._ensure_work(), i, prep, hocr):
                 self.stats.ocr_pages += 1
@@ -195,6 +199,37 @@ class Conversion:
         except Exception as exc:
             log.warning("OCR apply failed on page %s: %s", i + 1, exc)
             self.ocr_failed(i)
+
+    def write_searchable_pdf(self, dst: Path) -> int:
+        """PDF «с поиском»: выбранные листы как были, у распознанных сканов — невидимый текст поверх
+        (поиск, выделение и копирование, как после OCR в PDF24 или сканере). Возвращает число листов
+        с текстом; 0 — распознанных сканов нет, файл не создаётся."""
+        done = set(i for i in self.ocr_done if self.kinds.get(i) != "ocred")   # у «ocred» текст уже есть
+        dst.unlink(missing_ok=True)
+        if not done:
+            return 0
+        import pymupdf
+        font = pymupdf.Font(fontfile=ocr.ocr_font_file())
+        out = pymupdf.open()
+        n = 0
+        try:
+            for i in self.targets:
+                out.insert_pdf(self.doc, from_page=i, to_page=i)
+                if i in done:
+                    try:
+                        if ocr.add_text_layer(out[-1], self.work[i], self.ocr_geometry.get(i), font):
+                            n += 1
+                    except Exception:
+                        log.warning("text layer not added on page %s", i + 1, exc_info=True)
+            if n:
+                try:
+                    out.subset_fonts()
+                except Exception:
+                    log.debug("font subsetting skipped", exc_info=True)
+                out.save(dst, garbage=3, deflate=True)
+        finally:
+            out.close()
+        return n
 
     def ocr_failed(self, i: int) -> None:
         self._prepared.pop(i, None)
@@ -311,6 +346,11 @@ class Conversion:
             improve_structure(docx)   # заголовки → стили Word, содержание с отточием
         except Exception:
             log.exception("structure post-processing failed")
+        if plan and plan.drawings:
+            try:
+                place_drawings(docx, plan.drawings, made)
+            except Exception:
+                log.exception("drawing sheets not placed")
         if plan:
             try:
                 stats.headers = self._attach_furniture(docx, plan, made)
@@ -454,6 +494,15 @@ class Conversion:
             ok_s = bool(f.sides) and i in plan.bands["side"]
             exclude = ([f.header] if ok_h else []) + ([f.body_footer or f.footer] + list(f.drop) if ok_f else []) \
                 + (list(f.sides) if ok_s else [])
+            if ok_f:
+                try:
+                    area = fu.drawing_body(self.work[i], f)
+                    if area is not None:
+                        hide = [b for b in ([f.footer] + list(f.sides) + ([f.header] if f.header else [])) if b]
+                        plan.drawings[i] = (area, render_drawing(self.work[i], area, hide))
+                        exclude.append(area)    # тело листа — одна картинка, pdf2docx его не разбирает
+                except Exception:
+                    log.warning("drawing sheet check failed on page %s", i + 1, exc_info=True)
             plan.body_specs[i] = Spec(exclude=exclude, frame=f.frame,
                                       top_limit=f.header[3] if ok_h else None,
                                       bottom_limit=f.footer[1] if ok_f else None,
@@ -520,14 +569,87 @@ class _FurniturePlan:
     bands: dict = field(default_factory=lambda: {"header": {}, "footer": {}, "side": {}})
     body_specs: dict = field(default_factory=dict)
     distances: dict = field(default_factory=dict)
+    drawings: dict = field(default_factory=dict)     # номер страницы → (область чертежа, PNG)
+
+
+DRAWING_DPI = 200
+
+
+def render_drawing(page, area, hide) -> bytes:
+    """Картинка чертежа: область внутри рамки, штампы (они в колонтитулах) — белым."""
+    import pymupdf
+    from PIL import Image, ImageDraw
+    clip = pymupdf.Rect(area)
+    pix = page.get_pixmap(dpi=DRAWING_DPI, clip=clip, alpha=False)
+    img = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
+    k = pix.width / clip.width
+    draw = ImageDraw.Draw(img)
+    for b in hide:
+        r = pymupdf.Rect(b) & clip
+        if r.is_empty:
+            continue
+        draw.rectangle(((r.x0 - clip.x0) * k - 2, (r.y0 - clip.y0) * k - 2,
+                        (r.x1 - clip.x0) * k + 2, (r.y1 - clip.y0) * k + 2), fill="white")
+    buf = io.BytesIO()
+    img.save(buf, format="PNG", optimize=True)
+    return buf.getvalue()
+
+
+def place_drawings(docx, drawings: dict, made: list[int]) -> int:
+    """Чертёж листа — картинкой «за текстом» на своём месте страницы (как рамка): в поток он не
+    входит и не выталкивает ничего на следующую страницу."""
+    from docx.enum.section import WD_SECTION
+    from docx.oxml.ns import qn
+    from docx.oxml import OxmlElement
+    from docx.text.paragraph import Paragraph
+    from pdf2docx.common.docx import add_float_image
+
+    body = docx.element.body
+    page_secs = [s for s in docx.sections if s.start_type == WD_SECTION.NEW_PAGE]
+    if len(page_secs) != len(made):
+        raise RuntimeError(f"sections/pages mismatch ({len(page_secs)}/{len(made)})")
+    # первый абзац каждого листа: после абзаца с разрывом раздела предыдущего листа
+    starts, current = [], None
+    for el in body:
+        if current is None and el.tag == qn("w:p"):
+            current = el
+        if el.tag == qn("w:p") and el.find(f"{qn('w:pPr')}/{qn('w:sectPr')}") is not None:
+            starts.append(current if current is not None else el)
+            current = None
+    if current is not None:
+        starts.append(current)
+    if len(starts) < len(made):              # пустой последний лист: абзаца нет — нужен для привязки
+        p = OxmlElement("w:p")
+        sect = body.find(qn("w:sectPr"))
+        if sect is not None:
+            sect.addprevious(p)
+        else:
+            body.append(p)
+        starts.append(p)
+    placed = 0
+    for k, pid in enumerate(made):
+        if pid not in drawings or k >= len(starts):
+            continue
+        area, png = drawings[pid]
+        p = Paragraph(starts[k], docx._body)
+        add_float_image(p, io.BytesIO(png), area[2] - area[0], area[0], area[1])
+        placed += 1
+    return placed
 
 
 def convert_pdf(src: Path, dst: Path, opts: ConvertOptions, progress: ProgressFn = _noop,
-                xlsx_dst: Path | None = None) -> ConvertStats:
-    """Полная конвертация (серверная версия); xlsx_dst — заодно выгрузка в Excel."""
+                xlsx_dst: Path | None = None, pdf_dst: Path | None = None) -> ConvertStats:
+    """Полная конвертация (серверная версия); xlsx_dst — заодно выгрузка в Excel, pdf_dst — PDF
+    с распознанным текстом сканов (создаётся, только если сканы распознавались)."""
     conv = Conversion(src, opts, progress)
     try:
         conv.run_ocr()
+        if pdf_dst is not None:
+            try:
+                conv.write_searchable_pdf(pdf_dst)
+            except Exception:
+                log.exception("searchable PDF not written")
+                pdf_dst.unlink(missing_ok=True)
         return conv.finish(dst, xlsx_dst)
     finally:
         conv.close()

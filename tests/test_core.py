@@ -457,3 +457,58 @@ def test_line_across_cell_border_is_split():
     # линия выше строки — не режем
     assert len(split_at_barriers(ln, Barriers([(border, 10, 60)]))) == 1
 
+
+
+def test_cad_fonts_are_recognized():
+    from app.textfix import cad_font
+    for name in ("GOSTtypeA", "ABCDEF+GOST type B", "ISOCPEUR", "isocp", "Txt", "simplex"):
+        assert cad_font(name), name
+    for name in ("Arial", "TimesNewRomanPSMT", "Calibri-Bold", "Textile", None):
+        assert not cad_font(name), name
+
+
+def test_drawing_sheet_image_anchored_to_its_page():
+    import io
+    from docx.enum.section import WD_SECTION
+    from docx.oxml.ns import qn
+    from PIL import Image
+    from app.converter import place_drawings
+    buf = io.BytesIO()
+    Image.new("RGB", (20, 10), "white").save(buf, "PNG")
+    d = Document()
+    d.add_paragraph("лист 1")
+    d.add_section(WD_SECTION.NEW_PAGE)
+    d.add_section(WD_SECTION.NEW_PAGE)             # последний лист пуст: абзаца для привязки нет
+    drawings = {4: ((58, 15, 1176, 827), buf.getvalue()), 7: ((58, 15, 1176, 827), buf.getvalue())}
+    assert place_drawings(d, drawings, [3, 4, 7]) == 2
+    body = d.element.body
+    paras = [p for p in body if p.tag == qn("w:p")]
+    anchored = [k for k, p in enumerate(paras) if p.find(f".//{{{_WP}}}anchor") is not None]
+    # абзацы: «лист 1», разрыв листа 1, разрыв листа 2 (он же начало листа 2), новый — для листа 3
+    assert len(paras) == 4 and anchored == [2, 3]
+    anchor = paras[3].find(f".//{{{_WP}}}anchor")
+    assert anchor.get("behindDoc") == "1"
+
+
+_WP = "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"
+
+
+def test_rule_under_logo_and_code_goes_to_block_after_logo():
+    # шапка A3: логотип слева (ниже всех), шифр справа у верха логотипа; в Word шифр идёт после
+    # логотипа — линия на логотипе оказалась бы между ними, и шифр встал бы под линию
+    from types import SimpleNamespace
+    from pdf2docx.shape.Shape import Stroke
+    from app.vectorfix import _attach_rules
+
+    def block(bbox):
+        return SimpleNamespace(is_text_block=True, is_table_block=False, bbox=bbox,
+                               lines=[SimpleNamespace(bbox=bbox)])
+
+    logo, code = block((73.8, 32.8, 151.8, 69.5)), block((934.1, 35.4, 1147.8, 45.3))
+    layout = SimpleNamespace(blocks=[logo, code], working_bbox=(56, 28, 1150, 800),
+                             shapes=[Stroke({"start": (70, 79), "end": (1148, 79), "width": 0.7, "color": 0})])
+    _attach_rules(layout)
+    assert not getattr(logo, "_p2w_rules", None)
+    (side, _w, _c, space), = code._p2w_rules
+    assert side == "bottom" and space == pytest.approx(29.3, abs=0.1)     # предел Word — 31 pt
+    assert code._p2w_rule_anchor_gap == pytest.approx(79 - 69.5 - 0.7, abs=0.01)

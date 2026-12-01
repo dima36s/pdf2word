@@ -261,3 +261,65 @@ def test_rule_under_logo_and_code_becomes_table_bottom():
     assert [etree.QName(c).localname for c in mar] == ["left", "bottom", "right"]
     assert mar.find(W("bottom")).get(W("w")) == "180"          # 9 pt от низа логотипа до линии
 
+
+
+def test_code_beside_logo_is_raised_into_logo_line():
+    # шифр прижат к верху логотипа: pdf2docx ставит его под логотип отдельным абзацем, линия под
+    # шапкой оказывается ещё ниже → в колонтитуле шифр в строке логотипа, поднят, линия под ними
+    from docx.oxml.ns import qn
+    d = Document()
+    d.sections[0].page_width, d.sections[0].left_margin, d.sections[0].right_margin = Pt(842), Pt(56), Pt(28)
+    d.add_paragraph().add_run().add_picture(io.BytesIO(PNG), width=Pt(78), height=Pt(36.7))
+    code = d.add_paragraph()
+    r = code.add_run("Е110-0162-УКК.25.1087-РД-01-03.03.086-АТХ.ОЛ1")
+    r.font.size = Pt(10)
+    code.alignment = 2                                       # по правому краю
+    ppr = code._p.get_or_add_pPr()
+    bdr = etree.SubElement(ppr, qn("w:pBdr"))
+    etree.SubElement(bdr, qn("w:bottom"), {qn("w:val"): "single", qn("w:sz"): "6", qn("w:space"): "29"})
+    band = headers.prepare(d)
+    hint = {"text": "Е110-0162-УКК.25.1087-РД-01-03.03.086-АТХ.ОЛ1", "lift": 24.2, "rule": 9.2,
+            "stacked": True}
+    assert headers.merge_logo_and_text(band.elements, hint, d)
+    assert len(band.elements) == 1
+    p = band.elements[0]
+    assert p.find(f".//{{{headers.WP}}}inline") is not None and p.find(f".//{qn('w:tab')}") is not None
+    tab = p.find(f"{qn('w:pPr')}/{qn('w:tabs')}/{qn('w:tab')}")
+    assert tab.get(qn("w:val")) == "right" and tab.get(qn("w:pos")) == str((842 - 56 - 28) * 20)
+    assert p.find(f"{qn('w:pPr')}/{qn('w:pBdr')}/{qn('w:bottom')}").get(qn("w:space")) == "9"
+    pos = p.find(f".//{qn('w:position')}")
+    assert pos is not None and 40 <= int(pos.get(qn("w:val"))) <= 53    # 20–26 pt, не выше логотипа
+
+
+def test_logo_beside_text_needs_text_within_logo_height():
+    class Span:
+        def __init__(self, bbox, text):
+            self.bbox, self.text = bbox, text
+
+    from pdf2docx.image.ImageSpan import ImageSpan
+
+    class FakeImg(ImageSpan):
+        def __init__(self, bbox):
+            self.bbox = bbox
+
+    class Line:
+        def __init__(self, spans):
+            self.spans = spans
+
+    class Block:
+        is_text_block = True
+
+        def __init__(self, spans, bbox):
+            self.lines, self.bbox = [Line(spans)], bbox
+            self.text = "".join(s.text for s in spans if not isinstance(s, ImageSpan))
+
+    class Page:
+        def __init__(self, blocks):
+            self.sections = [[type("C", (), {"blocks": blocks})()]]
+
+    logo = Block([FakeImg((73.8, 32.8, 151.8, 69.5))], (73.8, 32.8, 151.8, 69.5))
+    top = Block([Span((934.1, 35.4, 1147.8, 45.3), "Е110-ОЛ1")], (934.1, 35.4, 1147.8, 45.3))
+    hint = headers.logo_beside_text(Page([logo, top]))
+    assert hint and hint["stacked"] and abs(hint["lift"] - 24.2) < 0.01
+    below = Block([Span((934.1, 75.0, 1147.8, 85.0), "Е110-ОЛ1")], (934.1, 75.0, 1147.8, 85.0))
+    assert headers.logo_beside_text(Page([logo, below])) is None           # под логотипом — не трогаем

@@ -209,3 +209,45 @@ def test_unsure_words_under_seal_dropped():
     ocr.drop_unsure_in_marks(res, [(289, 921, 833, 1373)])
     assert [w.text for w in res.paragraphs[0].lines[0].words] == ["Сухаревой", "Дата"]
 
+
+
+def _dot_center(img):
+    a = np.asarray(img.convert("L")).astype(float)
+    ys, xs = np.nonzero(a > 60)
+    w = a[ys, xs]
+    return float((xs * w).sum() / w.sum()), float((ys * w).sum() / w.sum())
+
+
+def test_scan_matrix_maps_prepared_scan_back_to_sheet():
+    # точка на листе → рендер → поворот и выравнивание как в prepare_scan → обратно scan_matrix
+    page_w, page_h, dpi = 595.0, 842.0, 100.0
+    w0, h0 = round(page_w / 72 * dpi), round(page_h / 72 * dpi)
+    for rotation in (0, 90, 270):
+        for skew in (0.0, 1.7):
+            img = Image.new("L", (w0, h0), 0)
+            ImageDraw.Draw(img).ellipse((600 - 4, 300 - 4, 600 + 4, 300 + 4), fill=255)
+            if rotation:
+                img = img.rotate(-rotation, expand=True)
+            if skew:
+                img = img.rotate(skew, resample=Image.BICUBIC)
+            x, y = _dot_center(img)
+            g = ocr.ScanGeometry((w0, h0), rotation, skew, dpi, (page_w, page_h), img.size)
+            pt = ocr.pymupdf.Point(x * 72 / dpi, y * 72 / dpi) * ocr.scan_matrix(g)
+            assert abs(pt.x - 600 * 72 / dpi) < 1.0 and abs(pt.y - 300 * 72 / dpi) < 1.0, (rotation, skew, pt)
+
+
+def test_text_layer_is_invisible_and_on_its_place():
+    pymupdf = ocr.pymupdf
+    font = pymupdf.Font(fontfile=ocr.ocr_font_file())
+    src = pymupdf.open()
+    text_page = src.new_page(width=595, height=842)
+    text_page.insert_text((100, 200), "Распознанный текст", fontsize=12, fontname="F", fontfile=ocr.ocr_font_file())
+    out = pymupdf.open()
+    sheet = out.new_page(width=595, height=842)
+    g = ocr.ScanGeometry((827, 1169), 0, 0.0, 100.0, (595, 842), (827, 1169))
+    assert ocr.add_text_layer(sheet, text_page, g, font) == 1
+    words = sheet.get_text("words")
+    assert [w[4] for w in words] == ["Распознанный", "текст"]
+    assert abs(words[0][0] - 100) < 2 and abs(words[0][3] - 200) < 6
+    pix = sheet.get_pixmap(dpi=50)
+    assert min(pix.samples) == 255                       # ничего не видно: режим отрисовки 3

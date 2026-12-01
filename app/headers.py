@@ -87,12 +87,207 @@ def band_pass(fitz_doc, cfg: dict, specs: dict, progress=None) -> dict:
                     page.make_docx(d)
                     tables = [tuple(b.bbox) for section in page.sections for column in section
                               for b in column.blocks if b.is_table_block]
-                    out[page.id] = (prepare(d), tables)
+                    band = prepare(d)
+                    try:
+                        lift = logo_beside_text(page)
+                        if lift is not None:
+                            merge_logo_and_text(band.elements, lift, d)
+                    except Exception:
+                        log.debug("logo and text kept stacked", exc_info=True)
+                    out[page.id] = (band, tables)
                 except Exception as exc:
                     log.warning("header/footer pass failed on page %s: %s", page.id + 1, exc)
             if progress:
                 progress(min(start + BAND_CHUNK, len(ids)), len(ids))
     return out
+
+
+def _plain_text(el) -> str:
+    return "".join(t.text or "" for t in el.iter(w("t")))
+
+
+def logo_beside_text(page) -> dict | None:
+    """Шифр справа от логотипа на высоте логотипа (шапка «логотип | шифр»).
+
+    pdf2docx ставит их в одну строку, только если низ каждого ниже середины другого
+    (Element.in_same_row); шифр, прижатый к верху логотипа, уходит под него отдельным абзацем, а
+    линия под шапкой — ещё ниже. В одной строке шифр стоит на её базовой линии — у низа логотипа.
+    → {"text", "lift": на сколько пунктов низ шифра выше низа логотипа, "rule": отступ линии под
+    шапкой от низа логотипа или None, "stacked": pdf2docx разнёс их по абзацам} или None."""
+    from pdf2docx.image.ImageSpan import ImageSpan
+
+    blocks = [b for section in page.sections for column in section for b in column.blocks
+              if b.is_text_block]
+
+    def parts(b):
+        spans = [s for line in b.lines for s in line.spans]
+        return ([s for s in spans if isinstance(s, ImageSpan)],
+                [s for s in spans if not isinstance(s, ImageSpan) and s.text.strip()])
+
+    def hint(img_box, text_box, text, stacked, block):
+        x1, top, bottom = img_box[2], img_box[1], img_box[3]
+        if bottom - top < 15 or text_box[0] < x1:
+            return None
+        if text_box[1] < top - 2 or text_box[3] > bottom + 2:
+            return None
+        lift = bottom - text_box[3]
+        if lift < 3:
+            return None          # и так у низа логотипа
+        return {"text": text.strip(), "lift": lift, "stacked": stacked,
+                "rule": getattr(block, "_p2w_rule_anchor_gap", None)}
+
+    logos, texts = [], []
+    for b in blocks:
+        imgs, spans = parts(b)
+        if len(imgs) == 1 and not spans:
+            logos.append(imgs[0].bbox)
+        elif spans and not imgs:
+            if len(b.lines) == 1:
+                texts.append(b)
+        elif len(imgs) == 1:     # pdf2docx уже поставил их в одну строку
+            box = (min(s.bbox[0] for s in spans), min(s.bbox[1] for s in spans),
+                   max(s.bbox[2] for s in spans), max(s.bbox[3] for s in spans))
+            found = hint(imgs[0].bbox, box, "".join(s.text for s in spans), False, b)
+            if found:
+                return found
+    for img in logos:
+        for t in texts:
+            found = hint(img, t.bbox, t.text, True, t)
+            if found:
+                return found
+    return None
+
+
+RPR_AFTER_POSITION = ("sz", "szCs", "highlight", "u", "effect", "bdr", "shd", "fitText",
+                      "vertAlign", "rtl", "cs", "em", "lang", "eastAsianLayout", "specVanish", "oMath")
+
+
+def _raise_run(r, half_points: int) -> None:
+    rpr = r.find(w("rPr"))
+    if rpr is None:
+        rpr = etree.Element(w("rPr"))
+        r.insert(0, rpr)
+    old = rpr.find(w("position"))
+    if old is not None:
+        rpr.remove(old)
+    el = etree.Element(w("position"), {w("val"): str(half_points)})
+    for name in RPR_AFTER_POSITION:
+        nxt = rpr.find(w(name))
+        if nxt is not None:
+            nxt.addprevious(el)
+            return
+    rpr.append(el)
+
+
+def _ppr_insert(ppr, el, before: tuple[str, ...]) -> None:
+    for name in before:
+        nxt = ppr.find(w(name))
+        if nxt is not None:
+            nxt.addprevious(el)
+            return
+    ppr.append(el)
+
+
+def merge_logo_and_text(elements: list, hint: dict, src_doc) -> bool:
+    """Шифр — в строку логотипа (через табуляцию) и поднят до своей высоты на листе
+    (hint — logo_beside_text). → изменено ли."""
+    text = hint["text"]
+    for i, el in enumerate(elements):
+        if el.tag != w("p"):
+            continue
+        inline = next(el.iter(f"{{{WP}}}inline"), None)
+        if inline is None:
+            continue
+        own = _plain_text(el).strip()
+        if own and own != text and not own.endswith(text):
+            return False
+        try:
+            img_h = int(inline.find(f"{{{WP}}}extent").get("cy")) / 12700.0
+        except (AttributeError, TypeError, ValueError):
+            return False
+        if hint["stacked"]:
+            if own or i + 1 >= len(elements):
+                return False
+            nxt = elements[i + 1]
+            if nxt.tag != w("p") or next(nxt.iter(f"{{{WP}}}inline"), None) is not None \
+                    or _plain_text(nxt).strip() != text:
+                return False
+            ppr, nppr = el.find(w("pPr")), nxt.find(w("pPr"))
+            if ppr is None:
+                ppr = etree.Element(w("pPr"))
+                el.insert(0, ppr)
+            jc = nppr.find(w("jc")) if nppr is not None else None
+            ind = nppr.find(w("ind")) if nppr is not None else None
+
+            def ind_tw(attr: str) -> int:
+                try:
+                    return int(float(ind.get(w(attr), "0"))) if ind is not None else 0
+                except ValueError:
+                    return 0
+            if jc is not None and jc.get(w("val")) in ("right", "end"):
+                sec = src_doc.sections[0]
+                width = int((sec.page_width - sec.left_margin - sec.right_margin) / 635)
+                tab = ("right", width - ind_tw("right"))
+            else:
+                tab = ("left", ind_tw("left"))
+            if tab[1] <= 0:
+                return False
+            tabs = etree.Element(w("tabs"))
+            etree.SubElement(tabs, w("tab"), {w("val"): tab[0], w("pos"): str(tab[1])})
+            old = ppr.find(w("tabs"))
+            if old is not None:
+                ppr.remove(old)
+            _ppr_insert(ppr, tabs, ("suppressAutoHyphens", "kinsoku", "wordWrap", "overflowPunct",
+                                    "topLinePunct", "autoSpaceDE", "autoSpaceDN", "bidi",
+                                    "adjustRightInd", "snapToGrid", "spacing", "ind", "jc"))
+            bdr = nppr.find(w("pBdr")) if nppr is not None else None
+            if bdr is not None:
+                bdr = copy.deepcopy(bdr)
+                bottom = bdr.find(w("bottom"))
+                if bottom is not None:
+                    try:
+                        space = float(bottom.get(w("space"), "0")) - hint["lift"]
+                    except ValueError:
+                        space = 0.0
+                    if hint.get("rule") is not None:
+                        space = hint["rule"]
+                    bottom.set(w("space"), str(max(0, min(31, round(space)))))
+                old = ppr.find(w("pBdr"))
+                if old is not None:
+                    ppr.remove(old)
+                _ppr_insert(ppr, bdr, ("shd", "tabs"))
+            tab_run = etree.SubElement(el, w("r"))
+            etree.SubElement(tab_run, w("tab"))
+            moved = [c for c in nxt if c.tag != w("pPr")]
+            for c in moved:
+                el.append(c)
+            elements.remove(nxt)
+        else:
+            moved = []
+            seen = False
+            for c in el:
+                if c.tag == w("r") and c.find(w("tab")) is not None:
+                    seen = True
+                    continue
+                if seen and c.tag == w("r"):
+                    moved.append(c)
+            if not moved:
+                return False
+        runs = [r for c in moved for r in ([c] if c.tag == w("r") else c.iter(w("r")))]
+        sizes = []
+        for r in runs:
+            sz = r.find(f"{w('rPr')}/{w('sz')}")
+            try:
+                sizes.append(int(sz.get(w("val"))) / 2.0 if sz is not None else 11.0)
+            except (TypeError, ValueError):
+                sizes.append(11.0)
+        size = max(sizes or [11.0])
+        lift = min(hint["lift"] + 0.2 * size, img_h - 1.4 * size)
+        if lift >= 1:
+            for r in runs:
+                _raise_run(r, int(round(2 * lift)))
+        return True
+    return False
 
 
 def copy_band(band: Band) -> Band:

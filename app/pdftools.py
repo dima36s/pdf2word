@@ -147,6 +147,37 @@ def inspect_pdf(path: Path, thumb_path: Path | None = None, thumb_width: int = 3
         return PdfInfo(pages=n, encrypted=False, scanned_pages=scanned, title=title)
 
 
+def merge_pdfs(parts: list[tuple[Path, str | None, str | None]], dst: Path, max_pages: int | None = None) -> int:
+    """Несколько PDF → один (части тома, приложения): [(файл, пароль, диапазон страниц)] по порядку.
+    Защищённые паролем части расшифровываются; результат без пароля. Возвращает число страниц."""
+    out = pymupdf.open()
+    try:
+        for path, password, pages in parts:
+            src = open_pdf(path, password)
+            try:
+                chosen = parse_page_range(pages, src.page_count) or list(range(src.page_count))
+                if max_pages and out.page_count + len(chosen) > max_pages:
+                    raise ConversionError(f"В объединённом документе больше {max_pages} стр. — "
+                                          "уменьшите диапазоны страниц или число файлов.")
+                start = None
+                for i in chosen + [None]:      # подряд идущие страницы — одной вставкой
+                    if start is None:
+                        start = prev = i
+                    elif i is None or i != prev + 1:
+                        out.insert_pdf(src, from_page=start, to_page=prev)
+                        start = prev = i
+                    else:
+                        prev = i
+            finally:
+                src.close()
+        if out.page_count == 0:
+            raise ConversionError("В объединённом документе нет страниц.")
+        out.save(dst, garbage=3, deflate=True)
+        return out.page_count
+    finally:
+        out.close()
+
+
 def render_thumbnail(page: pymupdf.Page, out: Path, width: int = 360) -> None:
     zoom = width / max(page.rect.width, 1)
     pix = page.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), alpha=False)

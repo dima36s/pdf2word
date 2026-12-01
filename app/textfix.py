@@ -1064,6 +1064,28 @@ def _set_run_scale(run, percent: int) -> None:
                               "w:em", "w:lang", "w:eastAsianLayout", "w:specVanish", "w:oMath")
 
 
+_CAD_FONT_RE = re.compile(r"gost|isocp|isocpeur|isoct|txt\b|simplex|romans", re.I)
+CAD_SUBSTITUTE = "Arial"
+
+
+def cad_font(name: str | None) -> bool:
+    """Шрифт САПР (GOST type A/B, ISOCPEUR): его нет в Word у большинства — подставляется шрифт шире,
+    и шифр в штампе («E250-0187-ДР.Ф.2023.17-РД-01-09.03.012-АТХ-006») обрезается или переносится."""
+    return bool(name) and bool(_CAD_FONT_RE.search(re.sub(r"^[A-Z]{6}\+", "", name)))
+
+
+def _set_run_font(run, name: str) -> None:
+    from docx.oxml.ns import qn
+
+    rpr = run._r.get_or_add_rPr()
+    fonts = rpr.find(qn("w:rFonts"))
+    if fonts is None:
+        run.font.name = name
+        fonts = rpr.find(qn("w:rFonts"))
+    for attr in ("w:ascii", "w:hAnsi", "w:cs", "w:eastAsia"):
+        fonts.set(qn(attr), name)
+
+
 def _patch_char_scaling() -> None:
     from pdf2docx.text.TextSpan import TextSpan
 
@@ -1074,7 +1096,13 @@ def _patch_char_scaling() -> None:
         try:
             font_size = round(self.size * 2) / 2.0 or self.size
             percent = None
-            ref = _reference_font(self.font, bool(self.flags & 2 ** 4), bool(self.flags & 2 ** 1))
+            bold, italic = bool(self.flags & 2 ** 4), bool(self.flags & 2 ** 1)
+            if cad_font(self.font):
+                # Arial есть везде; ширина — как в PDF (масштаб символов), узкий шрифт САПР не нужен
+                _set_run_font(docx_run, CAD_SUBSTITUTE)
+                ref = _reference_font(CAD_SUBSTITUTE, bold, italic)
+            else:
+                ref = _reference_font(self.font, bold, italic)
             if ref is not None and self.chars:
                 scale = horizontal_scale(self.chars, ref, font_size)
                 if scale is not None and abs(scale - 1.0) >= 0.03:

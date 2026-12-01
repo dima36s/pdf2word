@@ -129,3 +129,47 @@ def test_bad_ids(client):
     assert client.get("/api/tasks/not-an-id").status_code == 404
     assert client.get("/api/tasks/" + "0" * 32 + "/download").status_code == 404
     assert client.get("/api/zip?ids=../../etc").status_code == 404
+
+
+def test_merge_into_one_document(client):
+    a = upload(client, "report.pdf").json()
+    b = upload(client, "protected.pdf").json()
+    c = upload(client, "two_columns.pdf").json()
+    # защищённая часть без пароля не открывается
+    r = client.post("/api/merge", json={"parts": [{"id": a["id"]}, {"id": b["id"]}]})
+    assert r.status_code == 400 and "пароль" in r.json()["detail"]
+    r = client.post("/api/merge", json={"parts": [{"id": a["id"], "pages": "1-2"},
+                                                  {"id": b["id"], "password": "1234", "pages": "3"},
+                                                  {"id": c["id"]}]})
+    assert r.status_code == 201, r.text
+    merged = r.json()
+    import pymupdf
+    pages_c = pymupdf.open(SAMPLES / "two_columns.pdf").page_count
+    assert merged["pages"] == 2 + 1 + pages_c and not merged["encrypted"]
+    assert merged["merged_from"] == ["report.pdf", "protected.pdf", "two_columns.pdf"]
+    assert merged["output_name"] == "report (+2).docx"
+    assert client.post(f"/api/tasks/{merged['id']}/convert", json={}).status_code == 202
+    st = wait_done(client, merged["id"])
+    assert st["status"] == "done" and st["stats"]["pages_converted"] == merged["pages"]
+    assert not st["has_pdf"]          # сканов нет — PDF с текстом не нужен
+    assert client.get(f"/api/tasks/{merged['id']}/download?format=pdf").status_code == 404
+    # меньше двух частей — ошибка параметров
+    assert client.post("/api/merge", json={"parts": [{"id": a["id"]}]}).status_code == 422
+
+
+def test_searchable_pdf_for_scans(client):
+    from app import ocr
+    if not (ocr.tesseract_available() and ocr.available_languages()):
+        pytest.skip("нет Tesseract")
+    task = upload(client, "scan.pdf").json()
+    assert client.post(f"/api/tasks/{task['id']}/convert", json={"ocr": "auto"}).status_code == 202
+    st = wait_done(client, task["id"], 240)
+    assert st["status"] == "done" and st["has_pdf"], st
+    r = client.get(f"/api/tasks/{task['id']}/download?format=pdf")
+    assert r.status_code == 200 and r.headers["content-type"] == "application/pdf"
+    from urllib.parse import unquote
+    assert "scan (с текстом).pdf" in unquote(r.headers["content-disposition"])
+    import pymupdf
+    doc = pymupdf.open(stream=r.content, filetype="pdf")
+    text = doc[0].get_text()
+    assert "Отчёт" in text or "отчёт" in text

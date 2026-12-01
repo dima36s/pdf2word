@@ -245,3 +245,23 @@ def test_mirrored_even_odd_headers_repeat():
         pages.append(fu.PageElems(W, H, el))
     for f in fu.detect(pages):
         assert f.header is not None and f.footer is not None
+
+
+def test_cad_drawing_sheet_is_found_inside_frame():
+    import pymupdf
+    doc = pymupdf.open()
+    page = doc.new_page(width=1191, height=842)
+    frame, footer = (57, 14, 1177, 828), (692, 663, 1177, 828)
+    shape = page.new_shape()
+    for k in range(60):                                    # трубы и арматура плана — дуги и окружности
+        shape.draw_circle((150 + 9 * k, 300 + (k % 7) * 30), 6)
+    shape.finish(color=(0, 0, 0))
+    shape.commit()
+    f = fu.Furniture(footer=footer, frame=frame)
+    area = fu.drawing_body(page, f)
+    assert area == (58.0, 15.0, 1176.0, 827.0)
+    assert fu.drawing_body(page, fu.Furniture(footer=footer)) is None      # без рамки — не чертёж
+    # то же количество линий, но лист — текстовый (спецификация): не картинка
+    text = "Наименование и техническая характеристика оборудования " * 40
+    page.insert_textbox(pymupdf.Rect(80, 40, 1150, 650), text, fontsize=9)
+    assert fu.drawing_body(page, f) is None

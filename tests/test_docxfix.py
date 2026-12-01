@@ -237,3 +237,25 @@ def test_compatibility_mode():
     vals = [el.get(docxfix.w("val")) for el in d.settings.element.iter(docxfix.w("compatSetting"))
             if el.get(docxfix.w("name")) == "compatibilityMode"]
     assert vals == ["15"]
+
+
+def test_sheet_filled_by_exact_rows_is_fitted():
+    # спецификация: таблица до штампа из строк «точной» высоты (после конвертации они станут «не
+    # меньше»). Лист впритык → Word выносит хвост на пустой лист; строку надо ужать до содержимого
+    from docx.enum.table import WD_ROW_HEIGHT_RULE
+    from docx.shared import Mm
+    d = Document()
+    sec = d.sections[0]
+    sec.page_width, sec.page_height = Mm(210), Mm(297)
+    avail = sec.page_height.pt - sec.top_margin.pt - sec.bottom_margin.pt
+    t = d.add_table(rows=2, cols=2)
+    for row, h in zip(t.rows, (40.0, avail - 45.0)):
+        row.height, row.height_rule = Pt(h), WD_ROW_HEIGHT_RULE.EXACTLY
+        row.cells[0].text = "Поз."
+    assert docxfix.fit_pages(d) == 1
+    rows = d.element.body.findall(f".//{docxfix.w('tr')}")
+    heights = [docxfix._row_height(tr)[0] for tr in rows]
+    assert heights[0] == 40.0                                   # верхнюю строку не трогаем
+    assert heights[1] <= avail - 45.0 - 5                       # нижняя ужата под запас листа
+    h = rows[1].find(f"{docxfix.w('trPr')}/{docxfix.w('trHeight')}")
+    assert h.get(docxfix.w("hRule")) == "exact"                 # правило меняет уже _postprocess_docx

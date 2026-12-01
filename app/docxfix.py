@@ -780,7 +780,7 @@ def _is_tiny_neighbour(children, k: int) -> bool:
 # --------------------------------------------------------------------------- один лист PDF — одна страница
 
 LINE_FACTOR = 1.15          # высота строки одинарного интервала относительно кегля (оценка)
-FIT_SAFETY = 6.0            # pt запаса на лист (проверено на листах A3 спецификаций в LibreOffice)
+FIT_SAFETY = 9.0            # pt запаса на лист: Word раскладывает таблицы чуть выше LibreOffice
 FIT_SAFETY_PER_ROW = 0.5    # pt на строку таблицы (толщина линий)
 
 
@@ -1055,9 +1055,17 @@ def _shrink_last_rows(tbl, amount: float) -> float:
         if excess <= 0:
             break
         h = tr.find(f"{w('trPr')}/{w('trHeight')}")
-        if h is None or h.get(w("hRule")) == "exact":
+        if h is None:
             continue
-        min_h, content = _row_height(tr)
+        # «точная» высота станет «не меньше» (converter._postprocess_docx): строку можно ужать
+        # до её содержимого
+        min_h = _twip_attr(h, "val")
+        if h.get(w("hRule")) == "exact":
+            h.set(w("hRule"), "atLeast")
+            content = _row_height(tr)[1]
+            h.set(w("hRule"), "exact")
+        else:
+            content = _row_height(tr)[1]
         room = min_h - max(content, min_h * 0.6)
         if room <= 0.5:
             continue
@@ -1119,8 +1127,10 @@ def fit_pages(docx) -> int:
                     _reclaim([el for el in chunk if el is not first], h - target)
             excess -= sec_h - part.height()[0]
         tables = [el for part in parts if part.cols == 1 for el in part.elems if el.tag == w("tbl")]
-        if excess > 0 and tables:
-            excess -= _shrink_last_rows(tables[-1], excess)
+        for tbl in reversed(tables):
+            if excess <= 0:
+                break
+            excess -= _shrink_last_rows(tbl, excess)
     return fitted
 
 

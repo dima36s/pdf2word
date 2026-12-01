@@ -1094,6 +1094,7 @@ class PreparedScan:
     free_rules: list[Rect] = field(default_factory=list)   # линии полей формы, разделители
     marks: list[Rect] = field(default_factory=list)        # печати и подписи цветными чернилами
     combs: list[Rect] = field(default_factory=list)        # «номер в клетках»: рамки групп клеток
+    geometry: "ScanGeometry | None" = None                   # как img получена из листа PDF
 
 
 def flatten_light(img: Image.Image) -> Image.Image:
@@ -1302,6 +1303,7 @@ def prepare_scan(page: pymupdf.Page, dpi: int | None = None, detect_orientation:
         except Exception:
             photo = False
     gray = img.convert("L").filter(ImageFilter.MedianFilter(3))  # убирает «соль и перец» скана
+    size0 = img.size
     rotation = detect_rotation(gray) if detect_orientation and tesseract_available() else 0
     if rotation:
         img = img.rotate(-rotation, expand=True)
@@ -1339,7 +1341,77 @@ def prepare_scan(page: pymupdf.Page, dpi: int | None = None, detect_orientation:
             clean = _erase_ink(clean, img, ink, marks, real_dpi)
     except Exception:          # печати — улучшение, не повод терять страницу
         marks = []
-    return PreparedScan(img, clean, real_dpi, rules.h, rules.v, rules.free, marks, rules.combs)
+    geometry = ScanGeometry(size0, rotation, skew if abs(skew) >= 0.1 else 0.0, real_dpi,
+                            (page.rect.width, page.rect.height), img.size)
+    return PreparedScan(img, clean, real_dpi, rules.h, rules.v, rules.free, marks, rules.combs, geometry)
+
+
+@dataclass
+class ScanGeometry:
+    """Как подготовленная к распознаванию картинка получена из листа PDF (prepare_scan)."""
+    size: tuple[int, int]               # рендер листа, px
+    rotation: int                       # поворот по часовой: 0/90/180/270
+    skew: float                         # выравнивание наклона, ° (Image.rotate)
+    dpi: float                          # px на дюйм собранной страницы
+    page: tuple[float, float]           # размер листа, pt (как показан)
+    final: tuple[int, int]              # размер картинки после поворота и выравнивания, px
+
+
+def scan_matrix(g: ScanGeometry) -> pymupdf.Matrix:
+    """Координаты собранной из скана страницы (pt) → координаты исходного листа (pt), ось y вниз."""
+    w0, h0 = g.size
+    w1, h1 = (h0, w0) if g.rotation in (90, 270) else (w0, h0)
+    fx, fy = w1 / max(g.final[0], 1), h1 / max(g.final[1], 1)    # снимок после выпрямления — иного размера
+    th = math.radians(g.skew)
+    cos, sin = math.cos(th), math.sin(th)
+
+    def f(u: float, v: float) -> tuple[float, float]:
+        x, y = u * g.dpi / 72.0 * fx, v * g.dpi / 72.0 * fy
+        dx, dy = x - w1 / 2, y - h1 / 2                  # выравнивание наклона назад
+        x, y = w1 / 2 + dx * cos - dy * sin, h1 / 2 + dx * sin + dy * cos
+        if g.rotation == 90:                              # поворот назад
+            x, y = y, h0 - 1 - x
+        elif g.rotation == 180:
+            x, y = w0 - 1 - x, h0 - 1 - y
+        elif g.rotation == 270:
+            x, y = w0 - 1 - y, x
+        return x * g.page[0] / w0, y * g.page[1] / h0
+
+    (e, ff), (x1, y1), (x2, y2) = f(0, 0), f(1000, 0), f(0, 1000)
+    return pymupdf.Matrix((x1 - e) / 1000, (y1 - ff) / 1000, (x2 - e) / 1000, (y2 - ff) / 1000, e, ff)
+
+
+def add_text_layer(page: pymupdf.Page, text_page: pymupdf.Page, g: ScanGeometry | None,
+                   font: pymupdf.Font) -> int:
+    """Невидимый текст распознанной страницы text_page поверх исходного листа page (как в
+    «PDF с поиском»: лист выглядит как был, текст ищется и копируется). Возвращает число фрагментов."""
+    m = scan_matrix(g) if g is not None else pymupdf.Matrix(
+        page.rect.width / max(text_page.rect.width, 1), page.rect.height / max(text_page.rect.height, 1))
+    tw = pymupdf.TextWriter(page.rect)
+    n = 0
+    for block in text_page.get_text("dict")["blocks"]:
+        for line in block.get("lines", ()):
+            if abs(line["dir"][1]) > 0.1 or line["dir"][0] < 0:
+                continue        # вертикальная надпись: в слое — только горизонтальный текст
+            for span in line["spans"]:
+                text = span["text"]
+                if not text.strip():
+                    continue
+                size = span["size"]
+                width = span["bbox"][2] - span["bbox"][0]
+                length = font.text_length(text, fontsize=size)
+                if length > 0 and width > 0:
+                    size *= max(0.5, min(2.0, width / length))     # ширина как у слова на листе
+                try:
+                    tw.append(span["origin"], text, font=font, fontsize=size)
+                    n += 1
+                except Exception:
+                    continue
+    if n:
+        # морф TextWriter задан в координатах PDF (ось y вверх)
+        up = pymupdf.Matrix(m.a, -m.b, -m.c, m.d, m.e, -m.f)
+        tw.write_text(page, morph=(pymupdf.Point(0, 0), up), render_mode=3)
+    return n
 
 
 def erase_comb_frames(gray: Image.Image, combs: list[Rect], level: int = 150) -> Image.Image:
@@ -1650,9 +1722,13 @@ def apply_hocr(doc: pymupdf.Document, index: int, prep: PreparedScan, hocr: byte
     return n
 
 
-def ocr_replace_page(doc: pymupdf.Document, index: int, lang: str, dpi: int | None = None) -> int:
-    """Распознаёт страницу локальным Tesseract и заменяет её. Возвращает число слов."""
+def ocr_replace_page(doc: pymupdf.Document, index: int, lang: str, dpi: int | None = None,
+                     geometry: dict | None = None) -> int:
+    """Распознаёт страницу локальным Tesseract и заменяет её. Возвращает число слов.
+    geometry — сюда кладётся ScanGeometry страницы (для текстового слоя PDF: add_text_layer)."""
     prep = prepare_scan(doc[index], dpi)
+    if geometry is not None and prep.geometry is not None:
+        geometry[index] = prep.geometry
     hocr = _run_tesseract(scan_png(prep), ["-l", lang, "--dpi", str(int(prep.dpi)), "--psm", "3", "hocr"])
     try:
         combs = read_combs(prep, lang) if prep.combs else {}

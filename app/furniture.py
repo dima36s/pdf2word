@@ -184,10 +184,12 @@ def find_sides(page: PageElems, frame: Box | None) -> list[Box]:
         left = [e for e in page.elems if e.bbox[2] <= frame[0] + 1.5 and not _is_frame_elem(e, frame)]
         right = [e for e in page.elems if e.bbox[0] >= frame[2] - 1.5 and not _is_frame_elem(e, frame)]
         boxes = []
+        # подписи бокового штампа nanoCAD — шрифт САПР линиями («graphic»), не текст
+        lettered = ("text", "graphic")
         for group in (left, right):
-            if any(e.kind == "text" for e in group):
+            if any(e.kind in lettered for e in group):
                 boxes += geo.cluster_boxes((e.bbox for e in group), 3, 25)
-        return [b for b in boxes if any(e.kind == "text" and geo.contains(b, e.bbox, 1) for e in page.elems)]
+        return [b for b in boxes if any(e.kind in lettered and geo.contains(b, e.bbox, 1) for e in page.elems)]
     # без рамки боковой штамп стоит в поле подшивки (до ~20 мм от края листа)
     strip = min(22 * MM, 0.14 * W)
     vtexts = [e for e in page.elems if e.kind == "text" and e.vertical and e.bbox[2] <= strip]
@@ -572,3 +574,48 @@ def path_segments(items):
                 s = seg(a, b)
                 if s:
                     yield s
+
+
+# --------------------------------------------------------------------------- лист-чертёж
+
+DRAWING_MIN_STROKES = 150     # кривых и наклонных отрезков внутри рамки — это чертёж, не таблица
+DRAWING_MAX_CHARS = 1500      # текста внутри рамки (кроме штампов) — немного: подписи чертежа
+
+
+def drawing_body(page, f: Furniture) -> Box | None:
+    """Лист-чертёж САПР (план, схема) в рамке со штампом: внутри рамки — кривые и наклонные
+    линии, а подписи — шрифтом САПР линиями или короткими надписями.
+
+    pdf2docx разбирал такой лист на куски: обрывки чертежа картинками, рамку плана — таблицей во
+    всю высоту листа, надписи — абзацами; в Word тело не помещалось над штампом и уезжало на 2–4
+    страницы. Чертёж переносится одной картинкой на своём месте. Возвращает область внутри рамки
+    или None. page — страница pymupdf."""
+    if f.frame is None or f.footer is None:
+        return None
+    frame = f.frame
+    boxes = [b for b in [f.footer, f.header, *f.sides] if b]
+
+    def body(r) -> bool:
+        if r[2] <= frame[0] or r[0] >= frame[2] or r[3] <= frame[1] or r[1] >= frame[3]:
+            return False
+        return not any(geo.contains(b, r, 1.5) for b in boxes)
+
+    strokes = 0
+    for d in page.get_drawings():
+        if not body(tuple(d["rect"])):
+            continue
+        for it in d["items"]:
+            if it[0] == "c":
+                strokes += 1
+            elif it[0] == "l" and abs(it[1].x - it[2].x) > 0.5 and abs(it[1].y - it[2].y) > 0.5:
+                strokes += 1
+    if strokes < DRAWING_MIN_STROKES:
+        return None
+    chars = 0
+    for b in page.get_text("dict")["blocks"]:
+        if b.get("type") == 0 and body(tuple(b["bbox"])):
+            chars += sum(len(sp["text"].strip()) for ln in b["lines"] for sp in ln["spans"])
+    if chars > DRAWING_MAX_CHARS:
+        return None
+    return (frame[0] + 1.0, frame[1] + 1.0, frame[2] - 1.0, frame[3] - 1.0)
+

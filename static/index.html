@@ -89,8 +89,18 @@
             <select id="ocrLang"></select>
           </label>
         </div>
+        <div class="opt" id="mergeOpt" hidden>
+          <div class="opt-row">
+            <label class="switch">
+              <input type="checkbox" id="mergeToggle">
+              <span class="slider" aria-hidden="true"></span>
+              <span class="switch-label">Объединить в один документ</span>
+            </label>
+          </div>
+          <p class="opt-help">Файлы склеиваются в порядке карточек, с выбранными на них страницами, — получится один документ Word.</p>
+        </div>
         <div class="opt opt-note">
-          <p>Диапазон страниц и пароль можно задать на карточке файла.</p>
+          <p>Диапазон страниц и пароль можно задать на карточке файла. Для сканов, кроме Word, можно скачать исходный PDF с распознанным текстом — в нём работают поиск и копирование.</p>
         </div>
         <button class="btn btn-xl btn-primary btn-block" id="convertBtn" type="button" disabled>
           Конвертировать в Word

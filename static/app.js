@@ -13,6 +13,7 @@
     banner: $("#doneBanner"), doneTitle: $("#doneTitle"), doneSub: $("#doneSub"),
     downloadAll: $("#downloadAllBtn"), restart: $("#restartBtn"), toasts: $("#toasts"),
     ttlPill: $("#ttlPill"), ttlFeature: $("#ttlFeature"), sideFoot: $("#sideFoot"),
+    merge: $("#mergeToggle"), mergeOpt: $("#mergeOpt"),
   };
 
   const state = { cfg: null, files: [], uploading: 0, timer: null };
@@ -220,7 +221,9 @@
       if (s.headers) parts.push("шапка и штамп — в колонтитулах");
       meta.textContent = parts.join(" · ");
     } else {
-      meta.textContent = [t.pages ? `${t.pages} стр.` : null, fmtSize(item.size)].filter(Boolean).join(" · ");
+      const merged = t.merged_from && t.merged_from.length
+        ? `объединено из ${t.merged_from.length} ${plural(t.merged_from.length, ["файла", "файлов", "файлов"])}` : null;
+      meta.textContent = [t.pages ? `${t.pages} стр.` : null, fmtSize(item.size), merged].filter(Boolean).join(" · ");
     }
 
     const bar = $(".upload-bar", n);
@@ -274,12 +277,20 @@
         x.title = "Таблицы и текст в Excel (.xlsx), лист на каждую страницу";
         actions.appendChild(x);
       }
+      if (t.has_pdf) {
+        const p = document.createElement("a");
+        p.className = "btn btn-ghost btn-xlsx";
+        p.href = `api/tasks/${t.id}/download?format=pdf`;
+        p.textContent = "PDF с текстом";
+        p.title = "Исходный PDF, в котором у сканов появился распознанный текст: работают поиск и копирование";
+        actions.appendChild(p);
+      }
     } else if (st === "error" && !needPw) {
       const b = document.createElement("button");
       b.className = "btn btn-ghost"; b.type = "button"; b.textContent = "Повторить";
       b.addEventListener("click", () => convertItems([item]));
       actions.appendChild(b);
-    } else if (st === "upload-error") {
+    } else if (st === "upload-error" && item.file) {
       const b = document.createElement("button");
       b.className = "btn btn-ghost"; b.type = "button"; b.textContent = "Загрузить снова";
       b.addEventListener("click", () => { item.status = "wait-upload"; item.error = ""; item.uploadPct = 0; pumpUploads(); refresh(); });
@@ -346,6 +357,30 @@
     startPolling();
   }
 
+  async function mergeAndConvert(items) {
+    el.convert.disabled = true;
+    const label = el.convert.firstChild;
+    label.textContent = "Объединяю файлы… ";
+    const parts = items.map((i) => ({ id: i.task.id, pages: i.pages || null, password: i.password || null }));
+    const { ok, data } = await api("POST", "api/merge", { parts });
+    if (!ok) {
+      toast(errMsg(data, "Не удалось объединить файлы."), true);
+      refresh();
+      return;
+    }
+    for (const item of items) await removeItem(item);
+    const merged = {
+      lid: ++seq, file: null, name: data.name, size: data.size, status: "ready", uploadPct: 1,
+      task: data, password: "", unlocked: false, pages: "", error: "", xhr: null,
+    };
+    state.files.push(merged);
+    mountCard(merged);
+    showWorkspace(true);
+    el.merge.checked = false;
+    paint(merged);
+    await convertItems([merged]);
+  }
+
   function startPolling() {
     if (state.timer) return;
     state.timer = setInterval(poll, POLL_MS);
@@ -390,11 +425,14 @@
     const done = files.filter((i) => i.status === "done");
 
     el.convert.disabled = !ready.length || active;
+    el.mergeOpt.hidden = ready.length < 2 || active;
+    const merging = el.merge.checked && ready.length >= 2;
     el.convert.classList.toggle("is-finished", !ready.length && done.length > 0 && !active);
     const label = el.convert.firstChild;
     if (active) label.textContent = "Конвертация… ";
     else if (uploading && !ready.length) label.textContent = "Загрузка файлов… ";
     else if (!ready.length && done.length) label.textContent = "✓ Всё сконвертировано ";
+    else if (merging) label.textContent = `Объединить (${ready.length}) и конвертировать `;
     else if (ready.length && ready.length < n && !done.length) label.textContent = `Конвертировать (${ready.length}) `;
     else label.textContent = "Конвертировать в Word ";
 
@@ -426,7 +464,12 @@
   el.pick.addEventListener("click", () => el.input.click());
   el.addMore.addEventListener("click", () => el.input.click());
   el.input.addEventListener("change", () => { addFiles([...el.input.files]); el.input.value = ""; });
-  el.convert.addEventListener("click", () => convertItems(state.files.filter(convertible)));
+  el.convert.addEventListener("click", () => {
+    const ready = state.files.filter(convertible);
+    if (el.merge.checked && ready.length >= 2) mergeAndConvert(ready);
+    else convertItems(ready);
+  });
+  el.merge.addEventListener("change", refresh);
   el.restart.addEventListener("click", () => {
     for (const item of [...state.files]) removeItem(item);
     showWorkspace(false);

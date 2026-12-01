@@ -20,7 +20,7 @@ from pydantic import BaseModel, Field
 
 from . import __version__, ocr
 from .config import settings
-from .pdftools import ConversionError, inspect_pdf, open_pdf, parse_page_range, render_thumbnail
+from .pdftools import ConversionError, inspect_pdf, merge_pdfs, open_pdf, parse_page_range, render_thumbnail
 from .tasks import ACTIVE, Runner, TaskStore
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -90,16 +90,18 @@ def _output_name(name: str, ext: str = ".docx") -> str:
 FORMATS = {
     "docx": ("result.docx", ".docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
     "xlsx": ("result.xlsx", ".xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
+    "pdf": ("result.pdf", ".pdf", "application/pdf"),     # сканы с распознанным текстовым слоем
 }
 
 
 def _public(meta: dict) -> dict:
     task_id = meta["id"]
     out = {k: meta.get(k) for k in ("id", "name", "size", "pages", "encrypted", "scanned_pages",
-                                    "status", "error", "stats", "output_size", "created")}
+                                    "status", "error", "stats", "output_size", "created", "merged_from")}
     out["has_thumb"] = (store.dir(task_id) / "thumb.png").is_file()
     out["output_name"] = _output_name(meta["name"])
     out["has_xlsx"] = meta.get("status") == "done" and (store.dir(task_id) / "result.xlsx").is_file()
+    out["has_pdf"] = meta.get("status") == "done" and (store.dir(task_id) / "result.pdf").is_file()
     out["expires_at"] = meta["created"] + settings.file_ttl_min * 60
     if meta.get("status") == "processing":
         prog = store.read_json(task_id, "progress.json") or {}
@@ -269,17 +271,66 @@ async def convert(task_id: str, body: ConvertRequest) -> dict:
     return _public(meta)
 
 
+class MergePart(BaseModel):
+    id: str = Field(..., max_length=40)
+    pages: str | None = Field(None, max_length=200)
+    password: str | None = Field(None, max_length=256)
+
+
+class MergeRequest(BaseModel):
+    parts: list[MergePart] = Field(..., min_length=2, max_length=50)
+
+
+def _merged_name(names: list[str]) -> str:
+    stem = Path(names[0]).stem or "document"
+    return f"{stem} (+{len(names) - 1}).pdf"
+
+
+@app.post("/api/merge", status_code=201)
+async def merge(body: MergeRequest) -> dict:
+    """Несколько загруженных PDF → один новый файл (в порядке parts, с диапазонами страниц):
+    из него получится один документ Word. Пароли не сохраняются."""
+    metas = [_get(p.id) for p in body.parts]
+    for meta in metas:
+        if meta.get("status") in ACTIVE or meta.get("status") == "uploading":
+            raise HTTPException(409, f"«{meta['name']}» ещё обрабатывается.")
+    meta = store.create(_merged_name([m["name"] for m in metas]), 0)
+    task_id = meta["id"]
+    d = store.dir(task_id)
+    parts = [(store.dir(p.id) / "input.pdf", p.password, p.pages) for p in body.parts]
+    try:
+        await asyncio.to_thread(merge_pdfs, parts, d / "input.pdf", settings.max_pages)
+        info = await asyncio.to_thread(inspect_pdf, d / "input.pdf", d / "thumb.png")
+    except ConversionError as exc:
+        store.delete(task_id)
+        raise HTTPException(400, str(exc)) from exc
+    except Exception:
+        store.delete(task_id)
+        log.exception("merge failed")
+        raise HTTPException(500, "Не удалось объединить файлы.")
+    size = (d / "input.pdf").stat().st_size
+    meta = store.update(task_id, size=size, pages=info.pages, encrypted=False,
+                        scanned_pages=info.scanned_pages, status="uploaded",
+                        merged_from=[m["name"] for m in metas])
+    return _public(meta)
+
+
 @app.get("/api/tasks/{task_id}/download")
-def download(task_id: str, fmt: str = Query("docx", alias="format", pattern="^(docx|xlsx)$")):
-    """Готовый документ: format=docx (Word) или format=xlsx (таблицы и текст в Excel)."""
+def download(task_id: str, fmt: str = Query("docx", alias="format", pattern="^(docx|xlsx|pdf)$")):
+    """Готовый документ: format=docx (Word), format=xlsx (таблицы и текст в Excel) или format=pdf
+    (исходный PDF, где у сканов появился невидимый распознанный текст: поиск и копирование)."""
     meta = _get(task_id)
     file_name, ext, media = FORMATS[fmt]
     path = store.dir(task_id) / file_name
     if meta.get("status") != "done" or (fmt == "docx" and not path.is_file()):
         raise HTTPException(409, "Документ ещё не готов.")
     if not path.is_file():
-        raise HTTPException(404, "Выгрузки в Excel для этого документа нет.")
-    return FileResponse(path, filename=_output_name(meta["name"], ext), media_type=media)
+        raise HTTPException(404, "Выгрузки в Excel для этого документа нет." if fmt == "xlsx" else
+                            "В документе нет распознанных сканов — PDF с текстом не создавался.")
+    name = _output_name(meta["name"], ext)
+    if fmt == "pdf":
+        name = f"{Path(name).stem} (с текстом).pdf"
+    return FileResponse(path, filename=name, media_type=media)
 
 
 @app.delete("/api/tasks/{task_id}", status_code=204)

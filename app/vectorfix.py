@@ -303,6 +303,17 @@ def _attach_rules(layout) -> None:
             b = max(above, key=lambda b: b.bbox[3])
             if y - b.bbox[3] <= MAX_RULE_GAP:
                 target, side, gap = b, "bottom", y - b.bbox[3]
+                # блоки рядом с самым нижним (логотип | шифр), что идут в Word после него, встают под
+                # него: линия на логотипе оказалась бы между ними — шифр под линией. Линия — на последнем
+                order = {id(t): k for k, t in enumerate(texts)}
+                later = [o for o in above if order[id(o)] > order[id(b)] and o.bbox[3] > b.bbox[1]
+                         and min(o.bbox[2], b.bbox[2]) - max(o.bbox[0], b.bbox[0]) <= 0]
+                if later:
+                    target = max(later, key=lambda o: order[id(o)])
+                    gap = min(MAX_RULE_GAP, y - target.bbox[3])
+                    # от низа самого нижнего блока: если колонтитул поставит их в одну строку
+                    # (headers.merge_logo_and_text), отступ линии считается от неё
+                    target._p2w_rule_anchor_gap = max(0.0, y - b.bbox[3] - width)
         if target is None and below:
             b = min(below, key=lambda b: b.bbox[1])
             if b.bbox[1] - y <= MAX_RULE_GAP:
