@@ -74,7 +74,9 @@ def test_full_cycle(client):
     assert "spreadsheetml" in r.headers["content-type"]
     assert ".xlsx" in r.headers["content-disposition"]
     assert zipfile.ZipFile(io.BytesIO(r.content)).read("xl/workbook.xml")
-    assert client.get(f"/api/tasks/{task['id']}/download?format=pdf").status_code == 422
+    assert client.get(f"/api/tasks/{task['id']}/download?format=odt").status_code == 422
+    assert not st["has_pdf"]                 # сканов нет — PDF с текстом не создаётся
+    assert client.get(f"/api/tasks/{task['id']}/download?format=pdf").status_code == 404
 
     r = client.get(f"/api/zip?ids={task['id']}")
     assert r.status_code == 200
