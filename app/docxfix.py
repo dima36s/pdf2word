@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import copy
+import math
 import re
 
 from lxml import etree
@@ -782,6 +783,8 @@ def _is_tiny_neighbour(children, k: int) -> bool:
 LINE_FACTOR = 1.15          # высота строки одинарного интервала относительно кегля (оценка)
 FIT_SAFETY = 9.0            # pt запаса на лист: Word раскладывает таблицы чуть выше LibreOffice
 FIT_SAFETY_PER_ROW = 0.5    # pt на строку таблицы (толщина линий)
+SEGMENT_SLACK = 0.15        # кусок абзаца до 1,15 ширины по оценке — одна строка
+FIT_PICTURE_ROW = 4         # строка с картинкой — в запасе как ещё столько строк
 
 
 def _twip_attr(el, attr: str) -> float:
@@ -808,11 +811,13 @@ CHAR_WIDTH = 0.52           # средняя ширина буквы относ�
 
 def _text_width(p) -> float:
     """Оценка ширины текста абзаца в одну строку, pt."""
-    total = 0.0
+    return sum(_segment_widths(p))
+
+
+def _segment_widths(p) -> list[float]:
+    """Ширины кусков абзаца между разрывами строки (w:br), pt."""
+    segs = [0.0]
     for r in p.iter(w("r")):
-        text = "".join(t.text or "" for t in r.iter(w("t")))
-        if not text:
-            continue
         rpr = r.find(w("rPr"))
         size, scale = 11.0, 1.0
         if rpr is not None:
@@ -822,8 +827,12 @@ def _text_width(p) -> float:
                 scale = float(sc.get(w("val"))) / 100.0 if sc is not None else scale
             except (TypeError, ValueError):
                 pass
-        total += len(text) * size * CHAR_WIDTH * scale
-    return total
+        for child in r:
+            if child.tag == w("t"):
+                segs[-1] += len(child.text or "") * size * CHAR_WIDTH * scale
+            elif child.tag == w("br") and child.get(w("type")) in (None, "textWrapping"):
+                segs.append(0.0)
+    return segs
 
 
 def paragraph_height(p, width: float | None = None) -> float:
@@ -834,9 +843,14 @@ def paragraph_height(p, width: float | None = None) -> float:
     if width:
         ind = p.find(f"{w('pPr')}/{w('ind')}")
         room = width - _twip_attr(ind, "left") - _twip_attr(ind, "right") - max(_twip_attr(ind, "firstLine"), 0.0)
-        tw = _text_width(p)
-        if tw > 0 and room > 20:
-            lines = max(lines, int(tw // room) + 1)
+        if room > 20:
+            # каждый кусок между разрывами строки переносится сам по себе: абзац скана из строк
+            # с мягкими переносами и коротких строк («для ПВХ 145») выходил на три строки ниже
+            # (ширина текста оценена грубо: строка чуть шире места — ещё одна строка, не две)
+            segs = _segment_widths(p)
+            lines = max(lines, int(sum(segs) // room) + 1)
+            if len(segs) > 1:
+                lines = max(lines, sum(max(1, math.ceil(sw / room - SEGMENT_SLACK)) for sw in segs))
     rule = sp.get(w("lineRule")) if sp is not None else None
     # картинка в строке (логотип) задаёт высоту строки, если интервал не точный
     pictures = 0.0
@@ -963,7 +977,10 @@ def _el_height(el, width: float | None) -> tuple[float, int]:
         if el.find(f"{w('tblPr')}/{w('tblpPr')}") is not None:
             return 0.0, 0      # плавающая таблица места в потоке не занимает
         rows = el.findall(w("tr"))
-        return sum(max(*_row_height(tr)) for tr in rows), len(rows)
+        # строка с картинкой (эскиз скана в ячейке) в Word/LibreOffice выходит выше расчёта на
+        # отступы абзаца вокруг картинки — запас на неё как на несколько строк
+        weight = sum(1 + FIT_PICTURE_ROW * bool(tr.findall(f".//{w('drawing')}")) for tr in rows)
+        return sum(max(*_row_height(tr)) for tr in rows), weight
     return 0.0, 0
 
 
@@ -1009,7 +1026,7 @@ def _page_groups(docx) -> list[tuple[object, list[_PagePart]]]:
     return pages
 
 
-def _reclaim(elems: list, amount: float) -> float:
+def _reclaim(elems: list, amount: float, spread: bool = False) -> float:
     """Забирает до amount pt у отступов между блоками; возвращает, сколько забрано."""
     excess = amount
     # 1) пустые абзацы-отступы между блоками
@@ -1045,6 +1062,20 @@ def _reclaim(elems: list, amount: float) -> float:
         take = min(excess, before * 0.5)
         sp.set(w("before"), str(int(round((before - take) * 20))))
         excess -= take
+    # 4) средние интервалы «перед» — понемногу у всех: лист со скана (spread), где каждая строка —
+    #    абзац с отступом 6–10 pt, по-другому не ужать
+    if spread and excess > 0:
+        paras = [el for el in elems if el.tag == w("p")
+                 and _twip_attr(el.find(f"{w('pPr')}/{w('spacing')}"), "before") >= 3.0]
+        pool = sum(_twip_attr(el.find(f"{w('pPr')}/{w('spacing')}"), "before") for el in paras) * 0.4
+        if pool > 0:
+            share = min(1.0, excess / pool)
+            for p in paras:
+                sp = p.find(f"{w('pPr')}/{w('spacing')}")
+                before = _twip_attr(sp, "before")
+                take = before * 0.4 * share
+                sp.set(w("before"), str(int(round((before - take) * 20))))
+                excess -= take
     return amount - excess
 
 
@@ -1075,7 +1106,7 @@ def _shrink_last_rows(tbl, amount: float) -> float:
     return amount - excess
 
 
-def fit_pages(docx) -> int:
+def fit_pages(docx, extra: dict[int, float] | None = None) -> int:
     """Лист PDF не должен растягиваться на две страницы Word.
 
     pdf2docx воспроизводит положение блоков точными отступами, поэтому лист, заполненный до
@@ -1091,7 +1122,7 @@ def fit_pages(docx) -> int:
         _thin_filler_rows(tbl)
     fitted = 0
     header_h = footer_h = 0.0
-    for section, parts in _page_groups(docx):
+    for k, (section, parts) in enumerate(_page_groups(docx)):
         # колонтитулы выше полей раздвигают поля — Word считает от их реальной высоты
         try:
             width = (section.page_width - section.left_margin - section.right_margin) / 12700.0
@@ -1107,14 +1138,14 @@ def fit_pages(docx) -> int:
         sizes = [part.height() for part in parts]
         budget = sum(h for h, _ in sizes)
         rows = sum(r for _, r in sizes)
-        excess = budget - (avail - FIT_SAFETY - FIT_SAFETY_PER_ROW * rows)
+        excess = budget - (avail - FIT_SAFETY - FIT_SAFETY_PER_ROW * rows - (extra or {}).get(k, 0.0))
         if excess <= 0:
             continue
         fitted += 1
         # первый элемент листа не трогаем: он ставит таблицу к верху рамки
         first = parts[0].elems[0] if parts[0].elems else None
         single = [el for part in parts if part.cols == 1 for el in part.elems if el is not first]
-        excess -= _reclaim(single, excess)
+        excess -= _reclaim(single, excess, spread=bool(extra) and k in extra)
         for part in parts:
             if excess <= 0 or part.cols == 1:
                 continue
@@ -1134,8 +1165,44 @@ def fit_pages(docx) -> int:
     return fitted
 
 
+SOFT_HYPHEN = "\u00ad"
+
+
+def soft_hyphens(body) -> int:
+    """Знак мягкого переноса в тексте (перенос слова в конце строки скана: «монтаж-» / «ные») →
+    элемент <w:softHyphen/>: в середине строки Word его не показывает, у края — ставит дефис."""
+    n = 0
+    for t in list(body.iter(w("t"))):
+        text = t.text or ""
+        if SOFT_HYPHEN not in text:
+            continue
+        r = t.getparent()
+        if r is None or r.tag != w("r"):
+            t.text = text.replace(SOFT_HYPHEN, "")
+            continue
+        parts = text.split(SOFT_HYPHEN)
+        t.text = parts[0]
+        if parts[0] != parts[0].strip():
+            t.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
+        anchor = t
+        for part in parts[1:]:
+            sh = etree.Element(w("softHyphen"))
+            anchor.addnext(sh)
+            anchor = sh
+            n += 1
+            if part:
+                nt = etree.Element(w("t"))
+                nt.text = part
+                if part != part.strip():
+                    nt.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
+                anchor.addnext(nt)
+                anchor = nt
+    return n
+
+
 def improve_structure(docx) -> dict[str, int]:
     body = docx.element.body
+    soft_hyphens(body)
     fix_default_spacing(docx)
     shrink_section_breaks(body)
     res = {"grids": fix_table_grids(body), "heading_tables": heading_tables_to_paragraphs(body)}

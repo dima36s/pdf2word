@@ -9,7 +9,7 @@
   * wheels/               python-docx, pdf2docx, openpyxl (чистый Python, с PyPI)
   * app.zip               код конвертера из app/ (тот же, что на сервере)
   * tesseract/            Tesseract.js, ядро WebAssembly и модели rus/eng
-  * fonts/                Liberation Serif — шрифт распознанного текста
+  * fonts/                Liberation Serif и Sans — шрифты распознанного текста (гарнитура по скану)
 Источники: релиз Pyodide на GitHub, PyPI, npm. Внешних CDN сайт не использует.
 """
 from __future__ import annotations
@@ -39,11 +39,14 @@ TESSERACT_CORES = ["tesseract-core-relaxedsimd-lstm.wasm.js", "tesseract-core-si
                    "tesseract-core-lstm.wasm.js"]
 OCR_LANGS = ["rus", "eng"]
 APP_MODULES = ["__init__.py", "config.py", "converter.py", "docxfix.py", "furniture.py", "geometry.py", "headers.py",
-               "imagetrim.py", "ocr.py", "pdftools.py", "regionfix.py", "speedups.py", "textfix.py", "vectorfix.py",
+               "imagetrim.py", "ocr.py", "ocrstyle.py", "pdftools.py", "regionfix.py", "speedups.py", "textfix.py",
+               "vectorfix.py",
                "webapi.py", "xlsxexport.py"]
 FONT_DIRS = ["/usr/share/fonts/truetype/liberation", "/usr/share/fonts/truetype/liberation2",
              "/usr/share/fonts/liberation-serif", "/usr/share/fonts/liberation"]
-FONTS = ["LiberationSerif-Regular.ttf", "LiberationSerif-Bold.ttf"]
+FONTS = ["LiberationSerif-Regular.ttf", "LiberationSerif-Bold.ttf", "LiberationSerif-Italic.ttf",
+         "LiberationSerif-BoldItalic.ttf", "LiberationSans-Regular.ttf", "LiberationSans-Bold.ttf",
+         "LiberationSans-Italic.ttf", "LiberationSans-BoldItalic.ttf"]
 
 
 def log(msg: str) -> None:

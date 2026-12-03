@@ -194,14 +194,30 @@ def clip_stroke(spec: Spec, start, end) -> list[tuple[tuple[float, float], tuple
 
 def _frame_side(frame: Box, s, e) -> bool:
     """Отрезок лежит на стороне рамки (в том числе кусок стороны — Word рисует рамку кусками)."""
+    # сторона рамки скана может выступать за угол на несколько пунктов (лист перекошен)
     (x0, y0), (x1, y1) = s, e
     if abs(y0 - y1) <= 0.5:
         return (abs(y0 - frame[1]) <= 1.5 or abs(y0 - frame[3]) <= 1.5) and \
-            min(x0, x1) >= frame[0] - 2 and max(x0, x1) <= frame[2] + 2
+            min(x0, x1) >= frame[0] - FRAME_OVERHANG and max(x0, x1) <= frame[2] + FRAME_OVERHANG
     if abs(x0 - x1) <= 0.5:
         return (abs(x0 - frame[0]) <= 1.5 or abs(x0 - frame[2]) <= 1.5) and \
-            min(y0, y1) >= frame[1] - 2 and max(y0, y1) <= frame[3] + 2
+            min(y0, y1) >= frame[1] - FRAME_OVERHANG and max(y0, y1) <= frame[3] + FRAME_OVERHANG
     return False
+
+
+FRAME_OVERHANG = 6.0   # pt
+
+
+BAND_EDGE_TOL = 2.5   # pt
+DROP_BAND_EDGE = True
+
+
+def _on_band_edge(spec, s, e) -> bool:
+    """Горизонталь на границе тела листа и колонтитула (верх штампа, низ шапки)."""
+    (_, y0), (_, y1) = s, e
+    if abs(y0 - y1) > 0.5:
+        return False
+    return any(lim is not None and abs(y0 - lim) <= BAND_EDGE_TOL for lim in (spec.top_limit, spec.bottom_limit))
 
 
 def _touched(s, e, others) -> bool:
@@ -217,6 +233,49 @@ def _touched(s, e, others) -> bool:
                     and abs(a[1] - b[1]) <= 0.5:
                 return True
     return False
+
+
+def _spans_frame(frame: Box, s, e) -> bool:
+    """Линия от стороны до стороны рамки (вторая линия у её верха, разделитель на весь лист)."""
+    (x0, y0), (x1, y1) = s, e
+    if abs(y0 - y1) <= 0.5:
+        return min(x0, x1) <= frame[0] + 2 and max(x0, x1) >= frame[2] - 2
+    return min(y0, y1) <= frame[1] + 2 and max(y0, y1) >= frame[3] - 2
+
+
+FRAME_DOUBLE = 15.0   # pt: сквозная линия так близко к стороне рамки — вторая линия рамки
+
+
+def _frame_double(frame: Box, s, e) -> bool:
+    """Двойная рамка на скане (внешняя кромка листа и сама рамка): вторая линия — часть рамки."""
+    if not _spans_frame(frame, s, e):
+        return False
+    (x0, y0), (_, y1) = s, e
+    if abs(y0 - y1) <= 0.5:
+        return min(abs(y0 - frame[1]), abs(y0 - frame[3])) <= FRAME_DOUBLE
+    return min(abs(x0 - frame[0]), abs(x0 - frame[2])) <= FRAME_DOUBLE
+
+
+def _frame_border(frame: Box, s, e, others) -> bool:
+    """Сторона рамки — граница таблицы: к ней примыкает линия таблицы. Одна сквозная линия от
+    стороны до стороны (двойной верх рамки на скане, разделитель) таблицы не делает — иначе всё
+    тело листа становилось ячейкой, не влезало на страницу и уезжало на следующую."""
+    touching = [(a, b) for a, b in others if _touched(s, e, [(a, b)])]
+    if not touching:
+        return False
+    if any(not _spans_frame(frame, a, b) for a, b in touching):
+        return True
+    if len(touching) < 2:
+        return False
+    # несколько сквозных линий: таблица, если между ними есть поперечные им линии (столбцы)
+    side_vertical = abs(s[0] - e[0]) <= 0.5
+    if side_vertical:       # примыкают горизонтали; между ними ищем вертикали
+        coord = [a[1] for a, _ in touching]
+        lo, hi = min(coord), max(coord)
+        return any(abs(a[0] - b[0]) <= 0.5 and lo + 1 < (a[1] + b[1]) / 2 < hi - 1 for a, b in others)
+    coord = [a[0] for a, _ in touching]
+    lo, hi = min(coord), max(coord)
+    return any(abs(a[1] - b[1]) <= 0.5 and lo + 1 < (a[0] + b[0]) / 2 < hi - 1 for a, b in others)
 
 
 THIN = 3.0   # pt: заливка тоньше — это линия (так Word рисует границы таблиц и рамку)
@@ -258,7 +317,7 @@ def filter_shapes(page_engine, shapes: list, images: list) -> tuple[list, list]:
             start, end, thick = geom
             for s, e in clip_stroke(spec, start, end):
                 item = (s, e, _rebuild(sh, s, e, thick))
-                if spec.frame is not None and _frame_side(spec.frame, s, e):
+                if spec.frame is not None and (_frame_side(spec.frame, s, e) or _frame_double(spec.frame, s, e)):
                     frame_lines.append(item)
                 else:
                     lines.append(item)
@@ -268,9 +327,18 @@ def filter_shapes(page_engine, shapes: list, images: list) -> tuple[list, list]:
         else:
             out.append(sh)
     if spec.frame_mode == "touched":
-        # сторона рамки остаётся, только если служит границей таблицы (спецификация, штамп)
-        ends = [(s, e) for s, e, _ in lines]
-        lines += [item for item in frame_lines if _touched(item[0], item[1], ends)]
+        # сторона рамки остаётся, только если служит границей таблицы (спецификация, штамп);
+        # верхняя линия штампа на границе тела листа — не таблица: иначе на скане вся страница
+        # оказывалась одной ячейкой (верх рамки, её стороны и линия штампа)
+        ends = [(s, e) for s, e, _ in lines if not _on_band_edge(spec, s, e)]
+        lines += [item for item in frame_lines if _frame_border(spec.frame, item[0], item[1], ends)]
+    if DROP_BAND_EDGE and spec.keep is None and (spec.top_limit is not None or spec.bottom_limit is not None):
+        # верхняя линия штампа (низ шапки), оставшаяся в теле: граница таблицы над ней — только если
+        # к ней сверху подходят вертикали; иначе это просто линия штампа, а в тексте она стала бы
+        # нижней границей абзаца с отступом — и лишние пункты вытолкнули бы абзац на новую страницу
+        ends = [(s, e) for s, e, _ in lines if abs(s[0] - e[0]) <= 0.5]
+        lines = [item for item in lines if not _on_band_edge(spec, item[0], item[1])
+                 or _touched(item[0], item[1], ends)]
     out = [sh for _, _, sh in lines] + out
     if spec.keep is not None:
         # штамп и боковой штамп: линии сетки из САПР — кусками от стыка до стыка; в теле листа

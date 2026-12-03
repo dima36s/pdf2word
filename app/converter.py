@@ -128,6 +128,7 @@ class Conversion:
         self.stats = ConvertStats()
         self._prepared: dict[int, ocr.PreparedScan] = {}
         self.ocr_geometry: dict[int, ocr.ScanGeometry] = {}     # для текстового слоя PDF
+        self.scan_stats: dict[int, dict] = {}                     # рисунки и слова распознанных листов
         progress(1, "Открываю документ")
         self.doc = open_pdf(src, opts.password)
         self.work = self.doc
@@ -174,7 +175,7 @@ class Conversion:
             self.progress(5 + 40 * k / len(self.ocr_todo),
                           f"Распознаю текст: страница {i + 1} из {self.doc.page_count}")
             try:
-                if ocr.ocr_replace_page(work, i, lang, geometry=self.ocr_geometry):   # 0 — иллюстрация
+                if ocr.ocr_replace_page(work, i, lang, geometry=self.ocr_geometry, stats=self.scan_stats):
                     self.stats.ocr_pages += 1
                     self.ocr_done.append(i)
             except ocr.OcrError as exc:
@@ -193,7 +194,7 @@ class Conversion:
         if prep.geometry is not None:
             self.ocr_geometry[i] = prep.geometry
         try:
-            if ocr.apply_hocr(self._ensure_work(), i, prep, hocr):
+            if ocr.apply_hocr(self._ensure_work(), i, prep, hocr, stats=self.scan_stats):
                 self.stats.ocr_pages += 1
                 self.ocr_done.append(i)
         except Exception as exc:
@@ -281,6 +282,7 @@ class Conversion:
         collector = _PageErrorCollector()
         logging.getLogger().addHandler(collector)
         made: list[int] = []
+        pictured: set[int] = set()       # листы, ушедшие картинкой целиком
         plan = None
         try:
             # оформление (шапка, штамп): до 15 % хода; тело — пачками по BODY_CHUNK листов,
@@ -303,6 +305,7 @@ class Conversion:
                         log.warning("pages %s–%s parse error: %s", chunk[0] + 1, chunk[-1] + 1, exc)
                         self._parse_one_by_one(cv, chunk, cfg, collector)
                     to_parse = [p for p in cv.pages if not p.skip_parsing]
+                    failed = set()
                     for k, page in enumerate(to_parse):
                         progress(done + step * 0.6 * k / max(len(to_parse), 1), f"Разбираю страницу {page.id + 1}")
                         try:
@@ -310,15 +313,32 @@ class Conversion:
                         except Exception as exc:  # одна страница не должна валить весь документ
                             log.warning("page %s parse error: %s", page.id + 1, exc)
                             collector.pages.append(page.id + 1)
-                ready = [p for p in cv.pages if p.finalized]
+                            failed.add(page.id)
+                # неразобранный лист — тоже на своё место (картинкой), иначе он пропадал из документа
+                ready = [p for p in cv.pages if p.finalized or p.id in failed]
                 for k, page in enumerate(ready):
                     progress(done + step * (0.6 + 0.4 * k / len(ready)), f"Собираю Word: страница {page.id + 1}")
+                    mark = _body_mark(docx)
                     try:
+                        if page.id in failed:
+                            raise ConversionError("страница не разобрана")
                         page.make_docx(docx)
                         made.append(page.id)
                     except Exception as exc:
                         log.warning("page %s make_docx error: %s", page.id + 1, exc)
                         collector.pages.append(page.id + 1)
+                        # недоделанный лист (раздел без части текста) убирается, на его место —
+                        # лист PDF картинкой: ни текст листа не теряется, ни разделы не сбиваются
+                        _body_rollback(docx, mark)
+                        try:
+                            _picture_page(docx, self.doc[page.id])
+                            made.append(page.id)
+                            pictured.add(page.id)
+                            if plan is not None:
+                                plan.pages.pop(page.id, None)      # штамп — уже на картинке
+                        except Exception:
+                            log.exception("page %s not added as picture", page.id + 1)
+                            _body_rollback(docx, mark)
                 cv._pages.reset([])        # разобранная пачка больше не нужна
             if not made:
                 raise ConversionError("Не удалось разобрать ни одной страницы документа.")
@@ -346,9 +366,16 @@ class Conversion:
             improve_structure(docx)   # заголовки → стили Word, содержание с отточием
         except Exception:
             log.exception("structure post-processing failed")
+        floats: dict[int, list] = {}
         if plan and plan.drawings:
+            for pid, item in plan.drawings.items():
+                floats.setdefault(pid, []).append(item)
+        for pid, st in getattr(self, "scan_stats", {}).items():
+            if st.get("floats") and pid in made and pid not in pictured:
+                floats.setdefault(pid, []).extend(st["floats"])     # подписи поверх строк скана
+        if floats:
             try:
-                place_drawings(docx, plan.drawings, made)
+                place_drawings(docx, floats, made)
             except Exception:
                 log.exception("drawing sheets not placed")
         if plan:
@@ -364,7 +391,10 @@ class Conversion:
                 return self.finish(dst, xlsx_dst)
         try:
             from .docxfix import fit_pages
-            fit_pages(docx)       # лист PDF — одна страница Word (после колонтитулов: они занимают место)
+            # листы, восстановленные со скана: каждая строка — свой абзац с отступом, переносы в
+            # Word чуть другие — запас больше (отступы между строками есть откуда забрать)
+            scans = {k for k, pid in enumerate(made) if pid in getattr(self, "scan_stats", {})}
+            fit_pages(docx, {k: FIT_SCAN_SAFETY for k in scans})   # лист PDF — одна страница Word
         except Exception:
             log.exception("page fitting failed")
         dst = Path(dst)
@@ -423,10 +453,13 @@ class Conversion:
             return None
         try:
             elems = [fu.elements_from_fitz(self.work[i]) for i in eligible]
-            found = fu.detect(elems)
+            stats = getattr(self, "scan_stats", {})
+            found = fu.detect(elems, [bool((stats.get(i) or {}).get("drawing")) for i in eligible])
         except Exception:
             log.warning("page furniture detection failed", exc_info=True)
             return None
+        for i, pe, f in zip(eligible, elems, found):
+            self._scan_sheet_bands(i, pe, f)
         plan = _FurniturePlan()
         for i, pe, f in zip(eligible, elems, found):
             if not f.empty or f.frame is not None:
@@ -496,11 +529,16 @@ class Conversion:
                 + (list(f.sides) if ok_s else [])
             if ok_f:
                 try:
+                    hide = [b for b in ([f.footer] + list(f.sides) + ([f.header] if f.header else [])) if b]
                     area = fu.drawing_body(self.work[i], f)
                     if area is not None:
-                        hide = [b for b in ([f.footer] + list(f.sides) + ([f.header] if f.header else [])) if b]
                         plan.drawings[i] = (area, render_drawing(self.work[i], area, hide))
                         exclude.append(area)    # тело листа — одна картинка, pdf2docx его не разбирает
+                    elif (area := self._scan_drawing_area(i, f)) is not None:
+                        # скан-чертёж: тело уже вставлено картинкой скана (ocr.sheet_layout) — она же
+                        # и уходит «за текст» на своё место, как у чертежей из САПР
+                        plan.drawings[i] = (area, render_drawing(self.work[i], area, hide))
+                        exclude.append(area)
                 except Exception:
                     log.warning("drawing sheet check failed on page %s", i + 1, exc_info=True)
             plan.body_specs[i] = Spec(exclude=exclude, frame=f.frame,
@@ -518,6 +556,47 @@ class Conversion:
                 dist["footer"] = pe.height - (max(bottoms) if bottoms else f.footer[3]) - 0.5
             plan.distances[i] = dist
         return plan
+
+    def _scan_sheet_bands(self, i: int, pe, f) -> None:
+        """Скан листа по ГОСТ (ocr.sheet_layout нашёл рамку и основную надпись с графами): штамп —
+        в нижний колонтитул, даже если по линиям и надписям его не узнать (шрифт САПР прочитан
+        плохо, графы — картинками)."""
+        sh = (getattr(self, "scan_stats", {}).get(i) or {}).get("sheet")
+        if not sh:
+            return
+        frame = tuple(sh["frame"])
+        if f.frame is not None and all(abs(a - b) <= 5 for a, b in zip(f.frame, frame)):
+            frame = f.frame
+        # иначе — рамка по разметке листа: по линиям рамка выходила по краю бумаги на скане
+        top = sh["stamp_top"]
+        if not frame[1] < top < frame[3]:
+            return
+        f.frame = frame
+        if f.footer is not None and f.footer[1] < frame[3] - 2:
+            return      # штамп уже найден (по графам и линиям) — ему и быть
+        # левый край штампа: его линии на скане бывают левее стороны рамки (лист сдвинут при
+        # копировании) — обрубки линий в теле листа делали из рамки таблицу на весь лист
+        x0 = frame[0]
+        for e in pe.elems:
+            b = e.bbox
+            # линии самого штампа (низ рамки под боковым штампом бывает длиннее — его не считаем)
+            if (e.kind != "text" and b[3] - b[1] <= 1.5 and top - 1 <= b[1] <= frame[3] - 3
+                    and b[2] >= frame[2] - 2 and b[0] >= frame[0] - 10):
+                x0 = min(x0, b[0])
+        f.footer = (x0 - 1.0, top - 0.75, pe.width, pe.height)
+        f.body_footer = (f.footer[0], top + 0.75, pe.width, pe.height)
+
+    def _scan_drawing_area(self, i: int, f) -> tuple | None:
+        """Распознанный скан-чертёж (ocr.sheet_layout): тело листа — картинка скана, его место —
+        внутри рамки над штампом; уходит «за текст», штамп и боковой штамп — в колонтитулах."""
+        st = getattr(self, "scan_stats", {}).get(i)
+        if not st or not st.get("drawing") or f.frame is None or f.footer is None:
+            return None
+        x0, y0, x1, y1 = st["drawing"]
+        y1 = min(y1, f.footer[1] - 0.5)
+        if f.header:
+            y0 = max(y0, f.header[3] + 0.5)
+        return (x0, y0, x1, y1) if y1 - y0 > 20 and x1 - x0 > 20 else None
 
     def _attach_furniture(self, docx, plan: "_FurniturePlan", made: list[int]) -> int:
         from docx.enum.section import WD_SECTION
@@ -605,19 +684,24 @@ def place_drawings(docx, drawings: dict, made: list[int]) -> int:
     from pdf2docx.common.docx import add_float_image
 
     body = docx.element.body
-    page_secs = [s for s in docx.sections if s.start_type == WD_SECTION.NEW_PAGE]
+    sections = list(docx.sections)
+    page_secs = [s for s in sections if s.start_type == WD_SECTION.NEW_PAGE]
     if len(page_secs) != len(made):
         raise RuntimeError(f"sections/pages mismatch ({len(page_secs)}/{len(made)})")
-    # первый абзац каждого листа: после абзаца с разрывом раздела предыдущего листа
-    starts, current = [], None
+    # первый абзац каждого раздела: после абзаца с разрывом раздела предыдущего
+    firsts, current = [], None
     for el in body:
         if current is None and el.tag == qn("w:p"):
             current = el
         if el.tag == qn("w:p") and el.find(f"{qn('w:pPr')}/{qn('w:sectPr')}") is not None:
-            starts.append(current if current is not None else el)
+            firsts.append(current if current is not None else el)
             current = None
     if current is not None:
-        starts.append(current)
+        firsts.append(current)
+    # лист — раздел «с новой страницы»; непрерывные разделы за ним (колонки) — тот же лист:
+    # иначе картинка чертежа или подпись привязывалась к чужой странице
+    starts = [p for k, p in enumerate(firsts)
+              if k >= len(sections) or sections[k].start_type == WD_SECTION.NEW_PAGE]
     if len(starts) < len(made):              # пустой последний лист: абзаца нет — нужен для привязки
         p = OxmlElement("w:p")
         sect = body.find(qn("w:sectPr"))
@@ -630,10 +714,11 @@ def place_drawings(docx, drawings: dict, made: list[int]) -> int:
     for k, pid in enumerate(made):
         if pid not in drawings or k >= len(starts):
             continue
-        area, png = drawings[pid]
+        items = drawings[pid]
         p = Paragraph(starts[k], docx._body)
-        add_float_image(p, io.BytesIO(png), area[2] - area[0], area[0], area[1])
-        placed += 1
+        for area, png in (items if isinstance(items, list) else [items]):
+            add_float_image(p, io.BytesIO(png), area[2] - area[0], area[0], area[1])
+            placed += 1
     return placed
 
 
@@ -666,6 +751,56 @@ def export_xlsx(docx_path: Path, xlsx_path: Path, page_numbers: list[int] | None
         log.exception("xlsx export failed")
         xlsx_path.unlink(missing_ok=True)
         return 0
+
+
+def _body_mark(docx):
+    """Состояние тела документа перед листом: число элементов и копия последнего sectPr."""
+    from docx.oxml.ns import qn
+    body = docx.element.body
+    last = body[-1] if len(body) else None
+    sect = copy.deepcopy(last) if last is not None and last.tag == qn("w:sectPr") else None
+    return len(body), sect
+
+
+def _body_rollback(docx, mark) -> None:
+    """Вернуть тело документа к состоянию mark (_body_mark): убрать недоделанный лист."""
+    from docx.oxml.ns import qn
+    n0, sect = mark
+    body = docx.element.body
+    tail = body[-1] if len(body) and body[-1].tag == qn("w:sectPr") else None
+    keep = n0 - (1 if sect is not None else 0)
+    for el in list(body)[keep:]:
+        if el is not tail:
+            body.remove(el)
+    if sect is not None:
+        if tail is not None:
+            body.replace(tail, copy.deepcopy(sect))
+        else:
+            body.append(copy.deepcopy(sect))
+
+
+FIT_SCAN_SAFETY = 14.0      # pt запаса на листе со скана (строка текста с отступом)
+PICTURE_PAGE_DPI = 150
+
+
+def _picture_page(docx, page) -> None:
+    """Лист PDF картинкой на отдельной странице Word того же размера (запасной путь для листа,
+    который pdf2docx не смог собрать)."""
+    from docx.enum.section import WD_SECTION
+    from docx.shared import Pt
+    pix = page.get_pixmap(dpi=PICTURE_PAGE_DPI)
+    png = pix.tobytes("jpeg", jpg_quality=80) if pix.n >= 3 else pix.tobytes("png")
+    w, h = page.rect.width, page.rect.height
+    body = docx.element.body
+    first = not any(el.tag.endswith("}p") or el.tag.endswith("}tbl") for el in body)
+    sec = docx.sections[-1] if first else docx.add_section(WD_SECTION.NEW_PAGE)
+    sec.page_width, sec.page_height = Pt(w), Pt(h)
+    for side in ("left_margin", "right_margin", "top_margin", "bottom_margin"):
+        setattr(sec, side, Pt(0))
+    sec.header_distance = sec.footer_distance = Pt(0)
+    para = docx.add_paragraph()
+    para.paragraph_format.space_before = para.paragraph_format.space_after = Pt(0)
+    para.add_run().add_picture(io.BytesIO(png), width=Pt(w - 1), height=Pt(h - 2))
 
 
 def _finalize_docx(docx, title: str | None) -> None:

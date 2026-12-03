@@ -142,7 +142,9 @@ def _is_frame_elem(e: Elem, frame: Box | None) -> bool:
 
 # --------------------------------------------------------------------------- рамка
 
+FRAME_EDGE_RELAXED = 0.065   # рамка с неровными углами (скан) — не дальше этой доли от краёв
 FRAME_EDGE = 0.1     # рамка ГОСТ идёт по полям листа: не дальше 10 % высоты от верха и низа
+FRAME_CORNER_TOL = 7.0   # pt: углы рамки (на скане линии кривые, концы не сходятся на 2–3 мм)
 
 
 def find_frame(page: PageElems) -> Box | None:
@@ -162,8 +164,23 @@ def find_frame(page: PageElems) -> Box | None:
             top, bottom = min(hs, key=lambda s: s[1]), max(hs, key=lambda s: s[1])
             left, right = min(vs, key=lambda s: s[0]), max(vs, key=lambda s: s[0])
             box = (left[0], top[1], right[2], bottom[3])
-            ok = all(abs(a - b) <= 3 for a, b in ((top[0], left[0]), (top[2], right[2]),
-                                                    (left[1], top[1]), (left[3], bottom[3])))
+            # углы сходятся; на скане линии рамки чуть кривые и бывают продлены на боковой штамп
+            # (верхняя линия начинается левее рамки) — допуск шире, выступ наружу не мешает
+            t = FRAME_CORNER_TOL
+            span = bottom[3] - top[1]
+            slack = max(t, 0.08 * span)      # на скане сторона рамки у штампа бывает оборвана
+
+            def side_ok(v) -> bool:
+                return (v[1] <= top[1] + slack and v[3] >= bottom[3] - slack
+                        and min(v[3], bottom[3]) - max(v[1], top[1]) >= 0.85 * span)
+            strict = all(abs(a - b) <= 3 for a, b in ((top[0], left[0]), (top[2], right[2]),
+                                                        (left[1], top[1]), (left[3], bottom[3])))
+            relaxed = (top[0] <= left[0] + t and top[2] >= right[2] - t and bottom[0] <= left[0] + t
+                       and bottom[2] >= right[2] - t and side_ok(left) and side_ok(right))
+            # с допуском — только у самых краёв листа: контур большой таблицы под шапкой
+            # (E110, лист 313) с допуском тоже сходился бы в «рамку»
+            near_edges = top[1] <= FRAME_EDGE_RELAXED * H and H - bottom[3] <= FRAME_EDGE_RELAXED * H
+            ok = strict or (relaxed and near_edges)
             if ok and box[2] - box[0] >= 0.7 * W and box[3] - box[1] >= 0.7 * H:
                 best = box
     if best is None:
@@ -177,6 +194,9 @@ def find_frame(page: PageElems) -> Box | None:
 
 
 # --------------------------------------------------------------------------- боковой штамп
+
+SIDE_VALUE_COL = 9 * MM     # правее подписей бокового штампа — столбец значений (7 мм по ГОСТ)
+
 
 def find_sides(page: PageElems, frame: Box | None) -> list[Box]:
     W = page.width
@@ -198,8 +218,9 @@ def find_sides(page: PageElems, frame: Box | None) -> list[Box]:
     core = vtexts[0].bbox
     for e in vtexts[1:]:
         core = geo.union(core, e.bbox)
-    # клетки штампа: пути в той же полосе, пересекающиеся с текстом по вертикали
-    limit = core[2] + 3 * MM
+    # клетки штампа: пути в той же полосе, пересекающиеся с текстом по вертикали; правее подписей
+    # граф — ещё столбец значений (7 мм по ГОСТ: номер подлинника, подпись и дата от руки)
+    limit = core[2] + SIDE_VALUE_COL
     members = [e.bbox for e in page.elems
                if e.bbox[2] <= limit and e.bbox[1] < core[3] + 40 and e.bbox[3] > core[1] - 40]
     boxes = geo.cluster_boxes(members, 3, 25)
@@ -443,10 +464,12 @@ def repeated_bands(pages: list[PageElems], zone: float = 0.13) -> list[tuple[flo
 
 # --------------------------------------------------------------------------- всё вместе
 
-def detect(pages: list[PageElems]) -> list[Furniture]:
+def detect(pages: list[PageElems], picture_body: list[bool] | None = None) -> list[Furniture]:
+    """picture_body — для каждого листа: тело может быть одной картинкой (скан-чертёж после OCR)."""
     reps = repeated_bands(pages)
     result = []
-    for p, (rep_top, rep_bottom) in zip(pages, reps):
+    pics = picture_body or [False] * len(pages)
+    for p, (rep_top, rep_bottom), pic_ok in zip(pages, reps, pics):
         W, H = p.width, p.height
         f = Furniture()
         f.frame = find_frame(p)
@@ -494,7 +517,11 @@ def detect(pages: list[PageElems]) -> list[Furniture]:
         if f.footer and f.footer[3] - f.footer[1] > MAX_BAND_SHARE * H:
             f.footer, f.drop, f.body_footer = None, [], None
         excl = f.exclusions()
-        body = [e for e in p.elems if e.kind == "text" and not _inside_any(e.bbox, excl, 1.5)]
+        # тело — текст или (у скана-чертежа после OCR) крупный рисунок; у листа из Word с картинкой
+        # вместо текста оформление не выделяется — иначе картинка не помещалась между колонтитулами
+        body = [e for e in p.elems if not _inside_any(e.bbox, excl, 1.5) and (
+            e.kind == "text" or (pic_ok and e.kind == "graphic"
+                                 and (e.bbox[2] - e.bbox[0]) * (e.bbox[3] - e.bbox[1]) > 0.1 * W * H))]
         if not body:
             f = Furniture(frame=f.frame)
         result.append(f)

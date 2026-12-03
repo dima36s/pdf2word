@@ -535,6 +535,25 @@ def normalize_text_blocks(blocks: list[dict], barriers: Barriers = NO_BARRIERS) 
 _installed = False
 
 
+def _patch_table_structure() -> None:
+    """Сетка линий, из которой не выходит ни одной ячейки в первой строке (обрывки линий скана),
+    роняла разбор всей страницы (IndexError в TableStructure.x_cols) — и лист пропадал. Такая
+    сетка — не таблица: её линии остаются просто линиями."""
+    from pdf2docx.table.TableStructure import TableStructure
+
+    original = TableStructure.parse
+
+    def parse(self, fills):
+        try:
+            return original(self, fills)
+        except Exception:
+            log.debug("table structure not parsed", exc_info=True)
+            self.cells = []
+            return self
+
+    TableStructure.parse = parse
+
+
 def install_patches() -> None:
     """Подменяет извлечение текста в pdf2docx на версию с нормализацией (идемпотентно)."""
     global _installed
@@ -579,6 +598,14 @@ def install_patches() -> None:
         _patch_ragged_right()
     except Exception:
         log.exception("ragged right patch failed")
+    try:
+        _patch_table_structure()
+    except Exception:
+        log.exception("table structure patch failed")
+    try:
+        _patch_section_spacing()
+    except Exception:
+        log.exception("section spacing patch failed")
     try:
         _patch_tab_stop_rounding()
     except Exception:
@@ -757,6 +784,22 @@ def _drop_blank_blocks(cell) -> None:
         cell.blocks.reset(keep)
 
 
+def _patch_section_spacing() -> None:
+    """Колонки листа, налезающие друг на друга по высоте (скан с повёрнутыми вставками), дают
+    отрицательный отступ перед разделом — python-docx отказывается его записать, и лист терялся."""
+    from pdf2docx.layout.Sections import Sections
+
+    original = Sections.make_docx
+
+    def make_docx(self, doc):
+        for section in self:
+            if getattr(section, "before_space", 0) < 0:
+                section.before_space = 0.0
+        return original(self, doc)
+
+    Sections.make_docx = make_docx
+
+
 def _patch_merged_cell_align() -> None:
     from docx.enum.table import WD_CELL_VERTICAL_ALIGNMENT
     from docx.shared import Pt
@@ -770,7 +813,27 @@ def _patch_merged_cell_align() -> None:
             _drop_blank_blocks(self)
         except Exception:
             log.debug("blank cell blocks kept", exc_info=True)
-        original(self, table, indexes)
+        try:
+            original(self, table, indexes)
+        except Exception as exc:
+            # сетка из линий скана бывает «неправильной»: объединение ячеек пересекается с соседним
+            # или ширина ячейки выходит отрицательной — тогда весь лист терялся. Ячейка без
+            # объединения, с неотрицательной шириной: текст на месте, таблица чуть дробнее.
+            log.debug("cell %s made without merge: %s", indexes, exc)
+            merged, bbox = self.merged_cells, tuple(self.bbox)
+            try:
+                self.merged_cells = (1, 1)
+                x0, y0, x1, y1 = bbox
+                if x1 <= x0:
+                    self.update_bbox((x0, y0, x0 + 1, max(y1, y0 + 1)))
+                table.cell(*indexes)._element.clear_content()
+                table.cell(*indexes).add_paragraph()
+                original(self, table, indexes)
+            except Exception:
+                log.debug("cell %s left empty", indexes, exc_info=True)
+            finally:
+                self.merged_cells = merged
+            return
         try:
             if not bool(self) or not self.blocks or self.merged_cells[0] < 2:
                 return
