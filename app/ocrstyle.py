@@ -81,6 +81,7 @@ FAMILY_SAMPLE = 60              # слов на лист для выбора г�
 WORD_MIN_CONF = 75
 ITALIC_STRONG = 0.25            # одно слово с такой разницей — курсив
 ITALIC_GROUP = 0.10             # группа из 2+ слов со средней разницей не меньше — курсив
+ITALIC_MIN_LETTERS = 3          # слово короче — признак курсива не считается
 ITALIC_BREAK = -0.06            # слово с разницей ниже — прямое, группа рвётся
 
 
@@ -198,7 +199,9 @@ class ShapeStyler:
 
     def italic_delta(self, w, family: str) -> float | None:
         reg, ita = font_file(family, "regular"), font_file(family, "italic")
-        if not reg or not ita or sum(c.isalnum() for c in w.text) < 1:
+        # по цифрам, датам и коротким словам («и», «от», «2.10.2001г.») наклон не различить: они
+        # курсивом — только вместе с курсивными соседями
+        if not reg or not ita or sum(c.isalpha() for c in w.text) < ITALIC_MIN_LETTERS:
             return None
         s = self.scores(w.text, _box(w), {"r": reg, "i": ita})
         return None if s is None else s["i"] - s["r"]

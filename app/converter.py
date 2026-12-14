@@ -13,6 +13,7 @@ import logging
 import os
 import re
 import tempfile
+import statistics
 import time
 import zipfile
 from dataclasses import asdict, dataclass, field
@@ -109,6 +110,9 @@ def _noop(_p: float, _s: str) -> None:
     pass
 
 
+INK_DOC_PAGES = 3          # листов с надёжной толщиной обычного текста — есть с чем сравнить титул
+
+
 class Conversion:
     """Конвертация по шагам. На сервере всё делает convert_pdf(); в браузерной версии шаги
     вызываются из JavaScript, потому что распознавание сканов там выполняет Tesseract.js:
@@ -127,6 +131,7 @@ class Conversion:
         self.src, self.opts, self.progress = Path(src), opts, progress
         self.stats = ConvertStats()
         self._prepared: dict[int, ocr.PreparedScan] = {}
+        self._pending: dict[int, tuple] = {}       # браузер: листы, ждущие второго прохода OCR
         self.ocr_geometry: dict[int, ocr.ScanGeometry] = {}     # для текстового слоя PDF
         self.scan_stats: dict[int, dict] = {}                     # рисунки и слова распознанных листов
         progress(1, "Открываю документ")
@@ -175,12 +180,35 @@ class Conversion:
             self.progress(5 + 40 * k / len(self.ocr_todo),
                           f"Распознаю текст: страница {i + 1} из {self.doc.page_count}")
             try:
-                if ocr.ocr_replace_page(work, i, lang, geometry=self.ocr_geometry, stats=self.scan_stats):
+                if ocr.ocr_replace_page(work, i, lang, geometry=self.ocr_geometry, stats=self.scan_stats,
+                                        stroke_r=self._doc_stroke_r()):
                     self.stats.ocr_pages += 1
                     self.ocr_done.append(i)
             except ocr.OcrError as exc:
                 log.warning("OCR failed on page %s: %s", i + 1, exc)
                 self.ocr_failed(i)
+        self._rebuild_weak_ink(lang)
+
+    def _rebuild_weak_ink(self, lang: str) -> None:
+        """Листы, где жирность не с чем сравнить (титул: строк мало, почти все — жирные заголовки),
+        собираются заново с толщиной обычного текста по остальным листам документа."""
+        r = self._doc_stroke_r()
+        if r is None:
+            return
+        inks = {i: st.get("ink") for i, st in self.scan_stats.items() if i in self.ocr_done and st.get("ink")}
+        for i, (ref_r, weak, used) in inks.items():
+            if not weak or used or (ref_r is not None and ref_r <= ocr.INK_FALLBACK_OVER * r):
+                continue
+            try:
+                ocr.ocr_replace_page(self.work, i, lang, stats=self.scan_stats, stroke_r=r, src=self.doc[i])
+            except Exception:
+                log.warning("page %s not rebuilt with document stroke", i + 1, exc_info=True)
+
+    def _doc_stroke_r(self) -> float | None:
+        """Толщина обычного текста по распознанным листам (в долях кегля) или None — листов мало."""
+        strong = [st["ink"][0] for i, st in self.scan_stats.items()
+                  if i in self.ocr_done and st.get("ink") and st["ink"][0] and not st["ink"][1]]
+        return statistics.median(strong) if len(strong) >= INK_DOC_PAGES else None
 
     def prepare_ocr(self, i: int) -> bytes:
         """Браузер: подготовить страницу (наклон, линии таблиц) и вернуть PNG для Tesseract.js."""
@@ -188,13 +216,70 @@ class Conversion:
         self._prepared[i] = prep
         return ocr.scan_png(prep)
 
-    def apply_ocr(self, i: int, hocr: bytes | str) -> None:
-        """Браузер: собрать страницу из hOCR, полученного от Tesseract.js."""
+    def apply_ocr(self, i: int, hocr: bytes | str) -> list[bytes]:
+        """Браузер: собрать страницу из hOCR, полученного от Tesseract.js. Если на листе есть
+        повёрнутые надписи (боковой штамп, заголовки граф), номера в штампе или куски текста,
+        прочитанные мусором (строки соседних граф склеились), возвращает картинки для второго
+        прохода Tesseract.js (psm 6) — тогда лист собирает apply_ocr_more; иначе []."""
         prep = self._prepared.pop(i)
         if prep.geometry is not None:
             self.ocr_geometry[i] = prep.geometry
+        vjob, boxes, cjob, rboxes, rjob = None, [], None, [], None
         try:
-            if ocr.apply_hocr(self._ensure_work(), i, prep, hocr, stats=self.scan_stats):
+            res = ocr.parse_hocr(hocr)
+            cands = ocr.vertical_candidates(prep, res)
+            if cands:
+                vjob = ocr.vertical_job(prep, cands, ocr._body_char_px(res, prep.dpi))
+            boxes = ocr.stamp_number_boxes(prep, res)
+            if boxes:
+                cjob = ocr.cells_job(prep, boxes)
+            # куски, прочитанные мусором (строки соседних граф склеились), — заново по одному
+            rboxes = ocr.reread_boxes(prep, res)
+            if rboxes:
+                rjob = ocr.cells_job(prep, rboxes)
+        except Exception:
+            log.warning("page %s: second OCR pass not prepared", i + 1, exc_info=True)
+            vjob, boxes, cjob, rboxes, rjob = None, [], None, [], None
+        jobs = [ocr._png(sheet) for _up, sheet, _rows in vjob.sheets] if vjob else []
+        if cjob is not None:
+            jobs.append(ocr._png(cjob[0]))
+        if rjob is not None:
+            jobs.append(ocr._png(rjob[0]))
+        if not jobs:
+            self._build_ocr_page(i, prep, hocr)
+            return []
+        self._pending[i] = (prep, hocr, vjob, boxes, cjob, rboxes, rjob)
+        return jobs
+
+    def apply_ocr_more(self, i: int, hocrs: list) -> None:
+        """Браузер: второй проход — hOCR картинок apply_ocr (по порядку; None — не распознано)."""
+        prep, hocr, vjob, boxes, cjob, rboxes, rjob = self._pending.pop(i)
+        hocrs = list(hocrs or [])
+        n = len(vjob.sheets) if vjob else 0
+        vertical, reader, reread = [], None, None
+        try:
+            if vjob is not None:
+                vertical = ocr.vertical_from_hocr(vjob, (hocrs + [None] * n)[:n])
+            k = n
+            if cjob is not None:
+                if len(hocrs) > k and hocrs[k]:
+                    got = ocr.cells_from_hocr(prep, cjob[1], hocrs[k])
+                    table = {tuple(round(v) for v in b): words for b, words in zip(boxes, got)}
+
+                    def reader(bs):
+                        return [table.get(tuple(round(v) for v in b), []) for b in bs]
+                k += 1
+            if rjob is not None and len(hocrs) > k and hocrs[k]:
+                reread = (rboxes, ocr.reread_from_hocr(prep, rjob[1], hocrs[k]))
+        except Exception:
+            log.warning("page %s: second OCR pass not applied", i + 1, exc_info=True)
+        self._build_ocr_page(i, prep, hocr, vertical, reader, reread)
+
+    def _build_ocr_page(self, i: int, prep, hocr, vertical=None, reader=None, reread=None) -> None:
+        try:
+            # браузер: листы идут по порядку — толщина обычного текста по уже собранным листам
+            if ocr.apply_hocr(self._ensure_work(), i, prep, hocr, vertical=vertical, stats=self.scan_stats,
+                              reader=reader, reread=reread, stroke_r=self._doc_stroke_r()):
                 self.stats.ocr_pages += 1
                 self.ocr_done.append(i)
         except Exception as exc:
@@ -234,6 +319,7 @@ class Conversion:
 
     def ocr_failed(self, i: int) -> None:
         self._prepared.pop(i, None)
+        self._pending.pop(i, None)
         self.stats.warnings.append(f"Страница {i + 1}: не удалось распознать текст, вставлена картинкой.")
 
     # ------------------------------------------------------------------ основной разбор
@@ -477,6 +563,10 @@ class Conversion:
             content = [e for e in pe.elems if not inside(e, list(f.sides) + list(f.drop))]
             if content:
                 x0, x1 = min(e.bbox[0] for e in content), max(e.bbox[2] for e in content)
+                if f.frame is not None and i in getattr(self, "scan_stats", {}):
+                    # скан: всё содержимое листа — в рамке; пятна и пыль за ней не должны
+                    # раздвигать поля (иначе строки в Word выходят за правую линию рамки)
+                    x0, x1 = max(x0, f.frame[0] - 1.5), min(x1, f.frame[2] + 1.5)
                 plan.lr[i] = (min(72.0, round(max(x0, 0.0), 1)), min(72.0, round(max(pe.width - x1 - 1.0, 0.0), 1)))
             else:
                 plan.lr[i] = None
@@ -689,15 +779,22 @@ def place_drawings(docx, drawings: dict, made: list[int]) -> int:
     if len(page_secs) != len(made):
         raise RuntimeError(f"sections/pages mismatch ({len(page_secs)}/{len(made)})")
     # первый абзац каждого раздела: после абзаца с разрывом раздела предыдущего
-    firsts, current = [], None
+    # Лист, начатый таблицей (pdf2docx бывает весь лист кладёт в таблицу), — привязка к абзацу
+    # перед ней: первый абзац раздела тогда последний, с разрывом раздела, и он уходит на
+    # следующую страницу вместе с картинками
+    firsts, current, lead = [], None, None
     for el in body:
+        if el.tag == qn("w:sectPr"):
+            continue
+        if lead is None:
+            lead = el
         if current is None and el.tag == qn("w:p"):
             current = el
         if el.tag == qn("w:p") and el.find(f"{qn('w:pPr')}/{qn('w:sectPr')}") is not None:
-            firsts.append(current if current is not None else el)
-            current = None
-    if current is not None:
-        firsts.append(current)
+            firsts.append(current if lead.tag == qn("w:p") else lead)
+            current = lead = None
+    if lead is not None:
+        firsts.append(current if lead.tag == qn("w:p") or current is None else lead)
     # лист — раздел «с новой страницы»; непрерывные разделы за ним (колонки) — тот же лист:
     # иначе картинка чертежа или подпись привязывалась к чужой странице
     starts = [p for k, p in enumerate(firsts)
@@ -715,7 +812,18 @@ def place_drawings(docx, drawings: dict, made: list[int]) -> int:
         if pid not in drawings or k >= len(starts):
             continue
         items = drawings[pid]
-        p = Paragraph(starts[k], docx._body)
+        anchor = starts[k]
+        if anchor.tag != qn("w:p"):              # таблица в начале листа — абзац в 1 pt перед ней
+            para = OxmlElement("w:p")
+            ppr = OxmlElement("w:pPr")
+            sp = OxmlElement("w:spacing")
+            for key, val in (("w:before", "0"), ("w:after", "0"), ("w:line", "20"), ("w:lineRule", "exact")):
+                sp.set(qn(key), val)
+            ppr.append(sp)
+            para.append(ppr)
+            anchor.addprevious(para)
+            anchor = para
+        p = Paragraph(anchor, docx._body)
         for area, png in (items if isinstance(items, list) else [items]):
             add_float_image(p, io.BytesIO(png), area[2] - area[0], area[0], area[1])
             placed += 1

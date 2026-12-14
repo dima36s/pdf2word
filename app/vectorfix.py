@@ -123,6 +123,104 @@ def _join_cad_lines(shapes: list) -> list:
 
 # --------------------------------------------------------------------------- «полосатые» таблицы
 
+def install_table_orphans() -> None:
+    """Текст внутри таблицы, но вне её ячеек, не пропадает.
+
+    pdf2docx относит к таблице всё, что лежит в её габарите, а в ячейки раскладывает только то,
+    что в них попало. Если сетка неполная (линии рамки листа и края фото: справа от фото у
+    «ячейки» нет верхней границы, и непрямоугольная область ячейкой не стала), абзац там молча
+    исчезал. Такой блок отдаётся ближайшей ячейке. Ставится последним (поверх ускорения
+    speedups, который заменяет TableBlock.assign_blocks целиком)."""
+    from pdf2docx.table.TableBlock import TableBlock
+
+    original = TableBlock.assign_blocks
+
+    def assign_blocks(self, blocks: list):
+        original(self, blocks)
+        try:
+            cells = [c for row in self._rows for c in row if c]
+            if not cells:
+                return
+            orphans = []
+            for b in blocks:
+                bb = b.bbox
+                area = max(bb.get_area(), 1e-6)
+                covered = sum((c.bbox & bb).get_area() for c in cells if c.bbox.intersects(bb))
+                if covered < ORPHAN_COVERED * area and not any(x is b for c in cells for x in c.blocks):
+                    orphans.append(b)
+            if orphans:
+                orphans = _revive_hole_cells(self, orphans)
+            # строки одной «дыры» («Расходомер / электромагнитный») — вместе, в одну ячейку
+            groups: list[list] = []
+            for b in sorted(orphans, key=lambda b: (b.bbox.y0, b.bbox.x0)):
+                for g in groups:
+                    last = g[-1].bbox
+                    gap = b.bbox.y0 - last.y1
+                    if min(last.x1, b.bbox.x1) > max(last.x0, b.bbox.x0) and gap <= 0.6 * max(last.height, b.bbox.height):
+                        g.append(b)
+                        break
+                else:
+                    groups.append([b])
+            for g in groups:
+                x0, y0 = min(b.bbox.x0 for b in g), min(b.bbox.y0 for b in g)
+                x1, y1 = max(b.bbox.x1 for b in g), max(b.bbox.y1 for b in g)
+
+                def dist(c):
+                    cb = c.bbox
+                    dx = max(cb.x0 - x1, x0 - cb.x1, 0.0)
+                    dy = max(cb.y0 - y1, y0 - cb.y1, 0.0)
+                    return (round(dx + dy, 1), 0 if cb.x1 <= x0 + 1 else 1)     # поровну — левой
+                best = min(cells, key=dist)
+                for b in g:
+                    best.blocks.append(b)
+                log.debug("orphan blocks %s → cell %s", (round(x0), round(y0), round(x1), round(y1)),
+                          tuple(round(v) for v in best.bbox))
+        except Exception:
+            log.debug("orphan blocks not assigned", exc_info=True)
+
+    TableBlock.assign_blocks = assign_blocks
+
+
+def _revive_hole_cells(table, orphans: list) -> list:
+    """Позиция сетки, которую pdf2docx счёл «объединённой» (пустая рамка), хотя ни одна ячейка её
+    не накрывает, — обычная ячейка: её рамка по столбцу и строке, в неё — блоки, что в ней лежат.
+    → блоки, которым ячейка так и не нашлась."""
+    rows = table._rows
+    n_rows = len(rows)
+    n_cols = max((len(r) for r in rows), default=0)
+    covered = set()
+    cols: dict[int, list] = {}
+    for i, row in enumerate(rows):
+        for j, c in enumerate(row):
+            if not c:
+                continue
+            nr, nc = c.merged_cells
+            covered.update((a, b) for a in range(i, i + nr) for b in range(j, j + nc))
+            if nc == 1:
+                cols.setdefault(j, []).append((c.bbox.x0, c.bbox.x1))
+    left = list(orphans)
+    for i, row in enumerate(rows):
+        for j, c in enumerate(row):
+            if c or (i, j) in covered or j not in cols or i >= n_rows or j >= n_cols:
+                continue
+            xs0 = sorted(v[0] for v in cols[j])
+            xs1 = sorted(v[1] for v in cols[j])
+            x0, x1 = xs0[len(xs0) // 2], xs1[len(xs1) // 2]
+            y0, y1 = row.bbox.y0, row.bbox.y1
+            mine = [b for b in left if x0 <= (b.bbox.x0 + b.bbox.x1) / 2 <= x1 and y0 <= (b.bbox.y0 + b.bbox.y1) / 2 <= y1]
+            if not mine:
+                continue
+            c.update_bbox((x0, y0, x1, y1))
+            for b in mine:
+                c.blocks.append(b)
+            left = [b for b in left if not any(b is m for m in mine)]
+            log.debug("hole cell (%s, %s) revived for %d blocks", i, j, len(mine))
+    return left
+
+
+ORPHAN_COVERED = 0.01     # блок ячейками не покрыт (куски строк, задевших ячейку, pdf2docx берёт сам)
+
+
 def _install_shading_rows() -> None:
     """Строки таблицы, разделённые только заливкой (через одну серая), — отдельные строки Word.
 

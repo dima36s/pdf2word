@@ -6,7 +6,8 @@
  *   unlock   {key, password}     проверить пароль, получить превью
  *   start    {key, options}      начать конвертацию → список страниц-сканов для OCR
  *   prepare  {key, page}         подготовить скан → PNG для Tesseract.js
- *   apply    {key, page, hocr}   собрать страницу из hOCR
+ *   apply    {key, page, hocr}   собрать страницу из hOCR → {jobs, dpi}: картинки второго прохода
+ *   apply_more {key, page, hocrs} hOCR второго прохода (повёрнутые надписи, номера в штампе)
  *   skip     {key, page}         распознать не удалось — оставить страницу картинкой
  *   finish   {key}               собрать DOCX (и XLSX с таблицами)
  *   zip      {files:[{name,data}]}
@@ -117,6 +118,10 @@ self.onmessage = async (e) => {
         break;
       case "apply":
         result = call("apply", { key: e.data.key, page: e.data.page, hocr: e.data.hocr });
+        for (const j of result.jobs || []) transfer.push(j.buffer);
+        break;
+      case "apply_more":
+        result = call("apply_more", { key: e.data.key, page: e.data.page, hocrs: e.data.hocrs });
         break;
       case "skip":
         result = call("skip", { key: e.data.key, page: e.data.page });

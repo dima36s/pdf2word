@@ -630,6 +630,11 @@ def install_patches() -> None:
         speedups.install()
     except Exception:  # без ускорения результат тот же, только медленнее
         log.exception("speedup patch failed")
+    try:
+        from . import vectorfix
+        vectorfix.install_table_orphans()
+    except Exception:
+        log.exception("table orphans patch failed")
     _installed = True
 
 

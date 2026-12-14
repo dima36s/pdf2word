@@ -287,6 +287,9 @@ def detect_rules(gray: Image.Image, dpi: float, photo: bool = False, ignore=None
         max_thick += 2 * drift           # размытие + изгиб линии к краям листа
     h = _segments(h_mask, int(dpi * 0.35), max_thick, True, slope)
     v = _segments(v_mask, int(dpi * 0.18), max_thick, False, slope)
+    if not photo:
+        h = [a for a in h if not _in_texture(dark, a, True, tol, dpi)]
+        v = [b for b in v if not _in_texture(dark, b, False, tol, dpi)]
     combs = find_comb_boxes(dark, dpi, photo)
     if combs:
         h = [a for a in h if not _covered_by(a, combs, tol * 2)]
@@ -310,6 +313,36 @@ def detect_rules(gray: Image.Image, dpi: float, photo: bool = False, ignore=None
     vs = [_straight(b, dark, False) for b in v_keep]
     _snap_grid(h_keep, v_keep, hs, vs, t)
     return Rules(hs, vs, merge_rules([_straight(a, dark, True) for a in free], tol), combs, erase)
+
+
+TEXTURE_LINE_IN = 0.4     # дюйма: короче — проверяется, не точки ли это серой подложки
+TEXTURE_DENSITY = 0.25    # тёмных пикселей по обе стороны «линии» больше — это подложка, не линия
+TEXTURE_ROW_DENSITY = 0.15  # …и по всей ширине листа на её высоте — серая строка, а не штриховка
+
+
+def _in_texture(dark, r, horizontal: bool, tol: int, dpi: float) -> bool:
+    """Короткая «линия» внутри серой растровой подложки (строка паспорта материала на сером фоне):
+    столбик точек растра проходит за линию, и ячейка делилась на части («Тео|2етический»). У
+    настоящей линии по сторонам — белое (или текст на расстоянии), у «линии» растра — те же точки."""
+    x0, y0, x1, y1 = (int(v) for v in r)
+    length = (x1 - x0) if horizontal else (y1 - y0)
+    if length >= TEXTURE_LINE_IN * dpi:
+        return False
+    H, W = dark.shape
+    if horizontal:
+        a = dark[max(0, y0 - 2 * tol):max(0, y0 - tol), x0:x1]
+        b = dark[min(H, y1 + tol):min(H, y1 + 2 * tol), x0:x1]
+    else:
+        a = dark[y0:y1, max(0, x0 - 2 * tol):max(0, x0 - tol)]
+        b = dark[y0:y1, min(W, x1 + tol):min(W, x1 + 2 * tol)]
+    if not a.size or not b.size:
+        return False
+    if not (a.mean() > TEXTURE_DENSITY and b.mean() > TEXTURE_DENSITY):
+        return False
+    # подложка — серая строка таблицы во всю её ширину; штриховка стены на чертеже — пятно
+    # поменьше: её короткие прямые остаются линиями рисунка
+    band = dark[y0:max(y1, y0 + 1), :] if not horizontal else dark[max(0, y0 - tol):y1 + tol, :]
+    return band.size > 0 and band.mean() > TEXTURE_ROW_DENSITY
 
 
 def _snap_grid(h_bands, v_bands, hs: list, vs: list, tol: float) -> None:
@@ -737,6 +770,13 @@ def snap_size(pt: float) -> float:
 _JUNK_EDGE = "|_‘`'¦"
 
 
+_LONE_MARKS = set(".,‚„'\"`:;=<>")
+LOW_CONF_SHORT = 40       # слово из 1–2 букв с такой уверенностью и ниже — пятно, а не «и»/«в»
+
+
+FLAT_JUNK_PX = 4          # «слово» с буквами ниже стольких пикселей — штрих, а не текст
+
+
 def _clean_word(w: Word) -> Word | None:
     """Убирает артефакты сканирования: «|», «_», одиночные штрихи, мусор по краям слова."""
     text = w.text.strip(_JUNK_EDGE) if len(w.text) > 1 else w.text
@@ -748,8 +788,14 @@ def _clean_word(w: Word) -> Word | None:
     if not core:
         if text in ("|", "_", "‘", "`", "'", "¦", "~", "^", "°") or w.conf < 60 or len(text) > 3:
             return None
-    elif w.conf < 25 and len(core) <= 2 and not core.isdigit():
+        # отдельно стоящие точка, запятая, кавычка, «>»: в тексте знаки пристают к словам —
+        # отдельно их «читает» Tesseract из точек растровой подложки и пыли
+        if all(c in _LONE_MARKS for c in text) and w.conf < 90:
+            return None
+    elif len(core) <= 2 and not core.isdigit() and w.conf < LOW_CONF_SHORT:
         return None
+    elif w.y1 - w.y0 < FLAT_JUNK_PX:
+        return None     # «7», «oe» высотой в 1 px — штрих линии или пыль, а не буквы
     if text != w.text:
         w = Word(text, w.x0, w.y0, w.x1, w.y1, w.conf)
     return w
@@ -792,17 +838,27 @@ def _inside(cx: float, cy: float, rects) -> bool:
 _BULLET_LOOKALIKES = {"®", "©", "¢", "*", "°", "e", "o", "«", "»", "+", "•", "·", "●", "@", "€", "е", "о"}
 
 
+BULLET_SMALL = 0.45       # маркер ниже стольких кеглей — «•», даже если пункт со строчной
+
+
 def _fix_bullet(words: list[Word], fs_px: float) -> list[Word]:
     """Tesseract часто читает маркер списка «•» как «®», «©», «e» — исправляем по форме строки."""
     if len(words) >= 2 and words[0].text in _BULLET_LOOKALIKES:
         a, b = words[0], words[1]
-        if b.x0 - a.x1 > 0.3 * fs_px and b.text[:1].isupper() and (a.x1 - a.x0) < 0.8 * fs_px:
+        # пункт со строчной буквы («• огне-, дымо-…») — если знак маленький (ниже строчных),
+        # «©» в тексте — ростом с прописную
+        small = (a.y1 - a.y0) <= BULLET_SMALL * fs_px and b.text[:1].isalpha()
+        if b.x0 - a.x1 > 0.3 * fs_px and (b.text[:1].isupper() or small) and (a.x1 - a.x0) < 0.8 * fs_px:
             words = [Word("•", a.x0, a.y0, a.x1, a.y1, a.conf), *words[1:]]
     return words
 
 
 BOLD_RATIO = 1.25        # штрих толще обычного на четверть — жирный
 BOLD_WORD_RATIO = 1.28   # отдельное слово в обычной строке — с запасом: пикселей меньше
+
+
+INK_STRONG_LINES = 8      # строк основного кегля — толщина обычного текста листа надёжна
+INK_FALLBACK_OVER = 1.15  # «обычный» текст листа толще обычного по документу — на листе одни заголовки
 
 
 class InkAnalyzer:
@@ -827,6 +883,9 @@ class InkAnalyzer:
         self.skel = self._skeleton(m)
         self.ref: float | None = None
         self.body: float | None = None
+        self.ref_r: float | None = None      # обычная толщина штриха в долях кегля (px / px кегля)
+        self.weak = True                     # мало строк основного кегля — оценка ненадёжна
+        self.fallback_r: float | None = None  # толщина обычного текста по всему документу
 
     def _skeleton(self, m):
         import cv2
@@ -873,19 +932,23 @@ class InkAnalyzer:
         основного кегля (на листе может быть больше половины жирных заголовков)."""
         sized = [(px, size, sum(len(w.text) for w in ws)) for ws, size in lines
                  if size > 0 and (px := self.stroke_px(ws)) is not None]
-        if len(sized) < 3:
-            self.ref = None
+        self.ref, self.ref_r, self.weak = None, None, True
+        if not sized:
             return
         buckets: dict[float, int] = {}
         for _, size, n in sized:
             buckets[round(size)] = buckets.get(round(size), 0) + n
         body = max(buckets.items(), key=lambda kv: kv[1])[0]
-        near = sorted(px for px, size, _ in sized if abs(size - body) <= 0.2 * body)
-        if len(near) < 3:
-            self.ref = None
-            return
-        self.ref = near[len(near) // 4]
         self.body = float(body)
+        near = sorted(px for px, size, _ in sized if abs(size - body) <= 0.2 * body)
+        if len(sized) >= 3 and len(near) >= 3:
+            self.ref = near[len(near) // 4]
+            self.ref_r = self.ref * X_SIZE_TO_PT / body
+            self.weak = len(near) < INK_STRONG_LINES
+        # титульный лист: строк мало, и почти все — жирные заголовки; «обычная» толщина по ним
+        # жирная, и жирным не выходило ничего. Тогда — обычная толщина по остальным листам
+        if self.fallback_r and self.weak and (self.ref_r is None or self.ref_r > INK_FALLBACK_OVER * self.fallback_r):
+            self.ref = self.fallback_r * body / X_SIZE_TO_PT
 
     def expected(self, size: float) -> float:
         return self.ref * max(1.0, size / self.body) if (self.ref and self.body) else 0.0
@@ -916,7 +979,7 @@ def build_text_page(out_doc: pymupdf.Document, res: OcrResult, img: Image.Image,
                     h_rules: list[Rect] = (), v_rules: list[Rect] = (),
                     ink: InkAnalyzer | None = None, free_rules: list[Rect] = (),
                     marks: list[Rect] = (), shapes: bool = True, graphics: list[Rect] = (),
-                    floats: list[Rect] = ()) -> int:
+                    floats: list[Rect] = (), stamp_zone: Rect | None = None) -> int:
     """Добавляет в out_doc страницу с распознанным текстом, иллюстрациями и линиями таблиц.
     shapes — гарнитура листа и курсив по форме букв (ocrstyle). Возвращает число слов."""
     s = 72.0 / dpi
@@ -940,7 +1003,10 @@ def build_text_page(out_doc: pymupdf.Document, res: OcrResult, img: Image.Image,
         photos.append((x0, y0, x1, y1))
     # рисунки (эскизы, чертежи, подписи от руки — graphic_regions): картинкой, их «слова» — мусор
     for rect in graphics:
-        if any(_inside((rect[0] + rect[2]) / 2, (rect[1] + rect[3]) / 2, [p]) for p in photos):
+        # уже вставлен «фото» Tesseract — если оно покрывает рисунок почти целиком (чертёж над
+        # примечаниями больше «фото» на нём: по одному центру он пропускался, и подписи чертежа
+        # оставались текстом-мусором)
+        if any(_overlap(rect, p) >= 0.8 * max((rect[2] - rect[0]) * (rect[3] - rect[1]), 1.0) for p in photos):
             continue
         png = _scan_crop_png(img, rect)
         if png:
@@ -1004,12 +1070,26 @@ def build_text_page(out_doc: pymupdf.Document, res: OcrResult, img: Image.Image,
         xs = [ln.x_size for ln in par.lines if ln.x_size > 0]
         raw = (statistics.median(xs) if xs else 12 / s) * s / X_SIZE_TO_PT * width_k
         weight = sum(len(w.text) for ln in par.lines for w in ln.words)
-        raw_sizes.append((raw, weight))
+        # высота букв у Tesseract местами завышена (12,4 вместо 11): если ширина слов абзаца
+        # говорит другое — верим ширине. Вниз — по ширине всегда (по многим словам — уже при
+        # расхождении в 5 %); вверх — только если с ней согласны несколько слов (обозначение
+        # «СТМ(ТК, ЗК) 14-29-2009» в штампе): в узкой ячейке с выключкой одно слово растянуто
+        par_words = [w for ln in par.lines for w in ln.words]
+        par_bw = _size_by_width(par_words, regular, s)
+        many = sum(1 for w in par_words if w.conf >= 60 and sum(c.isalnum() for c in w.text) >= 2) >= PAR_WIDTH_MANY
+        cand = raw
+        if par_bw and (raw - par_bw) / par_bw > (PAR_WIDTH_TRUST_MANY if many else PAR_WIDTH_TRUST):
+            cand = par_bw
+        elif par_bw and (par_bw - raw) / par_bw > PAR_WIDTH_TRUST and _width_agrees(par_words, regular, s):
+            cand = par_bw
+        raw_sizes.append((raw, weight, cand))
+    # основной кегль листа — по уточнённым (с шириной слов) кеглям абзацев: по одной высоте букв
+    # он выходил 12 при тексте 11, и все абзацы в пределах 10 % тянулись к 12 — лист не помещался
     body = None
     if raw_sizes:
         buckets: dict[float, int] = {}
-        for raw, wgt in raw_sizes:
-            buckets[snap_size(raw)] = buckets.get(snap_size(raw), 0) + wgt
+        for _raw, wgt, cand in raw_sizes:
+            buckets[snap_size(cand)] = buckets.get(snap_size(cand), 0) + wgt
         body = max(buckets.items(), key=lambda kv: kv[1])[0]
 
     if ink is not None:
@@ -1036,18 +1116,16 @@ def build_text_page(out_doc: pymupdf.Document, res: OcrResult, img: Image.Image,
             stamp_box = max(low, key=lambda b: (b[2] - b[0]) * (b[3] - b[1]))
     except Exception:
         stamp_box = None
+    if stamp_zone is not None:
+        stamp_box = stamp_zone      # основная надпись по разметке листа (ocr.sheet_layout) надёжнее сетки
     # строки абзаца разного кегля (значение поля 10 pt и подпись под ним 8 pt) — кегль у каждой свой
     spread = {}
     for par in res.paragraphs:
         xs = [ln.x_size for ln in par.lines if ln.x_size > 0]
         spread[id(par)] = bool(xs) and max(xs) > 1.12 * min(xs)
     n_words = 0
-    for par, (raw, _) in zip(res.paragraphs, raw_sizes):
-        # высота букв у Tesseract местами завышена (12,4 вместо 11): если ширина слов абзаца
-        # говорит другое — верим ширине
-        par_bw = _size_by_width([w for ln in par.lines for w in ln.words], regular, s)
-        # только вниз: в узкой ячейке с выключкой слова растянуты, и ширина завышает кегль
-        cand = par_bw if par_bw and (raw - par_bw) / par_bw > PAR_WIDTH_TRUST else raw
+    justify = {id(par): e for par in res.paragraphs if (e := _justified_edge(par)) is not None}
+    for par, (raw, _, cand) in zip(res.paragraphs, raw_sizes):
         par_fs = body if body and abs(cand - body) / body <= 0.1 else snap_size(cand)
         for ln in par.lines:
             # значение поля и подпись под ним Tesseract относит к одному абзацу: кегль строки свой,
@@ -1081,8 +1159,14 @@ def build_text_page(out_doc: pymupdf.Document, res: OcrResult, img: Image.Image,
             if body and by_width and abs(by_width - body) / body <= BODY_WIDTH_SNAP and fs != body \
                     and abs(fs - body) / body <= 0.25:
                 fs = body
+
+            # маркер списка в начале строки Tesseract читает «©» с уверенностью 55 — _clean_word
+            # его бы выбросил; решает _fix_bullet (не маркер — выбрасывается ниже)
+            lead = ln.words[0] if ln.words and ln.words[0].text in _BULLET_LOOKALIKES \
+                and not ln.words[0].text.isalnum() else None
             words = [cw for k, w in enumerate(ln.words)
-                     if (cw := _clean_word(w) or _lone_dash(ln.words, k, fs / s, v_rules)) is not None]
+                     if (cw := _clean_word(w) or _lone_dash(ln.words, k, fs / s, v_rules)
+                         or (w if w is lead else None)) is not None]
             if not words:
                 continue
             cx, cy = (ln.bbox[0] + ln.bbox[2]) / 2, (ln.bbox[1] + ln.bbox[3]) / 2
@@ -1092,6 +1176,10 @@ def build_text_page(out_doc: pymupdf.Document, res: OcrResult, img: Image.Image,
             if not words:
                 continue
             words = fix_homoglyphs(_fix_bullet(words, fs / s))
+            if lead is not None and words and words[0] is lead and _clean_word(lead) is None:
+                words = words[1:]
+                if not words:
+                    continue
             if stamp_box is not None and _inside(cx, cy, [stamp_box]):
                 words = snap_stamp_words(words)
 
@@ -1128,8 +1216,36 @@ def build_text_page(out_doc: pymupdf.Document, res: OcrResult, img: Image.Image,
             y = ln.baseline * s
             prev_end = -1e9
             phrases = _phrases(words, fs / s, v_rules)
+            just = justify.get(id(par))
+            if just is not None and not last_line and len(_phrases(words, 1e9, v_rules)) == 1:
+                # строка абзаца «по ширине»: слова на своих местах, последнее — к общему правому
+                # краю (иначе в PDF строки разной длины и pdf2docx ставит выравнивание влево)
+                placed = _justify_line(words, styles, face_fonts, fs, s, just, bool(hyphen))
+                if placed is not None:
+                    for (x, text, (is_bold, is_italic, color)) in placed:
+                        writer(color).append((x, y), text, font=face_fonts[(bool(is_bold), bool(is_italic))],
+                                             fontsize=fs)
+                    n_words += len(words)
+                    continue
             idx = 0
-            for phrase in phrases:
+            in_stamp = stamp_box is not None and _inside(cx, cy, [stamp_box])
+            line_fs = fs
+            # строка Tesseract через графы таблицы («осадочного шва» | «мируемых пока-») с одной
+            # базовой линией на всех: строки соседних граф стоят вразбежку, и фрагмент другой графы
+            # вставал на 8 pt выше своего места — в Word между строками ячейки зияла пустота
+            ys = []
+            for ph in phrases:
+                bots = sorted(w.y1 for w in ph if sum(c.isalnum() for c in w.text) >= 2)
+                off = bots and abs(statistics.median(bots) - ln.baseline) > PHRASE_BASE_SHIFT * max(ln.x_size, 1.0)
+                ys.append(bots[0] * s if off else y)
+            for phrase, y in zip(phrases, ys):
+                # в штампе строка Tesseract идёт через графы, а высота букв ненадёжна (линии рядом):
+                # кегль каждой графы — по ширине её слов («СТМ(ТК,ЗК) 14-29-2009» — 16 pt, «4» — 11)
+                fs = line_fs
+                if in_stamp:
+                    pbw = _size_by_width(phrase, regular, s)
+                    if pbw and abs(pbw - line_fs) / line_fs > PAR_WIDTH_TRUST:
+                        fs = snap_size(pbw)
                 # внутри фрагмента группируем подряд идущие слова одного стиля
                 runs: list[tuple[tuple, list[Word]]] = []
                 for w in phrase:
@@ -1157,7 +1273,9 @@ def build_text_page(out_doc: pymupdf.Document, res: OcrResult, img: Image.Image,
     for v in res.vertical:
         if _inside((v.x0 + v.x1) / 2, (v.y0 + v.y1) / 2, photos):
             continue
-        fs = snap_size(max(4.0, v.size_px * s / 0.95))
+        # кегль — по высоте букв, но не больше ширины столбика: «слово» с мусором рядом давало
+        # высоту в пол-листа, и «Инв» выходило буквами в 60 pt поперёк чертежа
+        fs = snap_size(max(4.0, min(v.size_px * s / 0.95, (v.x1 - v.x0) * s / 0.8, VERT_MAX_PT)))
         if v.up:      # снизу вверх: базовая линия у правого края столбика, начало — внизу
             origin = pymupdf.Point(v.x1 * s - 0.22 * fs, v.y1 * s)
             angle = 90
@@ -1187,8 +1305,12 @@ def build_text_page(out_doc: pymupdf.Document, res: OcrResult, img: Image.Image,
     return n_words
 
 
+PHRASE_BASE_SHIFT = 0.45       # низ слов фрагмента строки дальше стольких кеглей от её базовой линии —
+                               # фрагмент на своей (по низу слов)
 WIDTH_SIZE_TRUST = 0.2         # кегль по высоте расходится с кеглем по ширине больше — по ширине
 PAR_WIDTH_TRUST = 0.1          # то же для абзаца целиком (слов больше — оценка надёжнее)
+PAR_WIDTH_TRUST_MANY = 0.05    # …а по ширине многих слов (не меньше PAR_WIDTH_MANY) — уже при таком
+PAR_WIDTH_MANY = 8
 BODY_WIDTH_SNAP = 0.1          # строка шириной слов в пределах 10 % от основного кегля — основным
 
 
@@ -1202,6 +1324,51 @@ def _size_by_width(words: list[Word], font: pymupdf.Font, s: float) -> float | N
                 vals.append((w.x1 - w.x0) * s / unit)
                 chars += len(w.text)
     return statistics.median(vals) if vals and chars >= 4 else None
+
+
+JUSTIFY_TOL = 0.6       # концы строк абзаца в пределах стольких «x» друг от друга — по ширине
+JUSTIFY_MIN_LINES = 3   # строк в абзаце (вместе с последней)
+
+
+def _justified_edge(par: Paragraph) -> float | None:
+    """Абзац «по ширине»: все строки, кроме последней, кончаются на одном правом крае (переносы,
+    растянутые пробелы скана). → этот край, px; иначе None."""
+    lines = [ln for ln in par.lines if ln.words]
+    if len(lines) < JUSTIFY_MIN_LINES:
+        return None
+    body = lines[:-1]
+    ends = [ln.words[-1].x1 for ln in body]
+    xs = [ln.x_size for ln in lines if ln.x_size > 0]
+    if not xs:
+        return None
+    tol = JUSTIFY_TOL * statistics.median(xs)
+    if max(ends) - min(ends) > tol:
+        return None
+    left = min(ln.words[0].x0 for ln in lines)
+    if max(ends) - left < 12 * statistics.median(xs):
+        return None                      # узкая колонка (ячейка): короткие строки совпадают случайно
+    return statistics.median(ends)
+
+
+def _justify_line(words: list[Word], styles: list, faces: dict, fs: float, s: float, edge: float,
+                  hyphen: bool):
+    """Слова строки «по ширине»: каждое на своём месте скана, последнее кончается на edge.
+    → [(x, текст, стиль)] или None, если слова не помещаются (шрифт шире скана)."""
+    sp = faces[(False, False)].text_length(" ", fontsize=fs)
+    out, prev_end = [], -1e9
+    for k, (w, st) in enumerate(zip(words, styles)):
+        last = k == len(words) - 1
+        text = w.text if (last and hyphen) else w.text + " "
+        width = faces[(bool(st[0]), bool(st[1]))].text_length(text, fontsize=fs)
+        if last:
+            x = edge * s + sp - width        # конец видимого текста — на краю, пробел за ним
+            if x < prev_end + 0.3 * sp:
+                return None
+        else:
+            x = max(w.x0 * s, prev_end)
+        out.append((x, text, st))
+        prev_end = x + width
+    return out
 
 
 def _width_agrees(words: list[Word], font: pymupdf.Font, s: float) -> bool:
@@ -1823,6 +1990,8 @@ VERT_MIN_LEN = 2.5        # кеглей: вертикальная надпис�
 VERT_MAX_THICK = 2.6      # кеглей: и не толще (одна-две строки)
 VERT_MIN_CONF = 60
 VERT_MIN_CONF_DOWN = 75
+VERT_WORD_RATIO = 2.2      # «слово» горизонтального прохода выше ширины во столько раз — повёрнутое
+VERT_MAX_PT = 16            # повёрнутые надписи (графы бокового штампа, заголовки) — не крупнее
 VERT_MIN_CONF_LATIN = 88   # надпись без русских букв — только при такой уверенности
 VERT_MAX = 40             # надписей на лист — больше не читаем (штриховка, а не текст)
 
@@ -1883,6 +2052,9 @@ STAMP_SNAP_RATIO_LONG = 0.65
 STAMP_SNAP_CONF = 85
 
 
+STAMP_NGRAM_GAP = 1.0     # промежуток между словами одного названия графы — не больше высоты слов
+
+
 def snap_stamp_words(words: list[Word]) -> list[Word]:
     """Графы штампа, прочитанные с ошибкой («goxym.», «/lodn», «Macca», «Aonuooban»), — к их
     названиям: сначала по три и два слова подряд — к названиям из стольких же слов («Подп. и дата»,
@@ -1900,8 +2072,14 @@ def snap_stamp_words(words: list[Word]) -> list[Word]:
             group = words[k:k + n]
             if len(group) < n or all(sure(w) for w in group):
                 continue
+            # слова одной графы стоят через пробел; «докум. | Подп. | Дата» — три соседние графы
+            hgt = max(w.y1 - w.y0 for w in group)
+            if any(b.x0 - a.x1 > STAMP_NGRAM_GAP * hgt for a, b in zip(group, group[1:])):
+                continue
             text = " ".join(w.text for w in group)
             lab = snap_label(text, by_len[n], STAMP_SNAP_RATIO_LONG)
+            if lab and not snap_label(group[0].text, [lab.split()[0]], 0.5):
+                lab = None                         # и первое слово похоже на первое слово графы
             if lab:
                 out.append(Word(lab, group[0].x0, min(w.y0 for w in group), group[-1].x1,
                                 max(w.y1 for w in group), max(w.conf for w in group)))
@@ -1933,19 +2111,27 @@ def snap_label(text: str, labels=SIDE_LABELS, min_ratio: float = 0.5) -> str | N
     return best if difflib.SequenceMatcher(None, got, norm(best)).ratio() >= min_ratio else None
 
 
-def read_vertical(prep: PreparedScan, cands: list[Rect], lang: str, ch: float) -> list[VText]:
-    """Читает кандидатов в вертикальный текст: все столбики, повёрнутые в строку, собираются в одну
-    картинку (по строке на кандидата) и читаются за один вызов Tesseract для каждого направления;
-    у каждого кандидата остаётся направление с лучшей уверенностью."""
+@dataclass
+class VerticalJob:
+    """Повёрнутые столбики, собранные в картинки для Tesseract (по одной на направление)."""
+    ch: float
+    crops: list            # [(box, crop)]
+    sheets: list           # [(up, Image, rows)], rows = [(k, top, rotated)]
+    cands: list | None = None   # сами столбики (без полей crops)
+
+
+def vertical_job(prep: PreparedScan, cands: list[Rect], ch: float) -> VerticalJob | None:
+    """Все столбики, повёрнутые в строку, — в одну картинку на каждое направление (по строке на
+    кандидата): так их читает один вызов Tesseract (psm 6), в том числе Tesseract.js в браузере."""
     if not cands:
-        return []
+        return None
     pad = int(0.3 * ch)
     crops = []
     W, H = prep.clean.size
     for x0, y0, x1, y1 in cands:
         box = (max(0, int(x0) - pad), max(0, int(y0) - pad), min(W, int(x1) + pad), min(H, int(y1) + pad))
         crops.append((box, prep.clean.crop(box)))
-    best: dict[int, tuple[float, list]] = {}
+    sheets = []
     for up in (True, False):
         rows, y, width = [], int(ch), 0
         for k, (box, crop) in enumerate(crops):
@@ -1956,9 +2142,17 @@ def read_vertical(prep: PreparedScan, cands: list[Rect], lang: str, ch: float) -
         sheet = Image.new("L", (width + 2 * int(ch), y + int(ch)), 255)
         for k, top, r in rows:
             sheet.paste(r, (int(ch), top))
-        try:
-            hocr = _run_tesseract(_png(sheet), ["-l", lang, "--dpi", str(int(prep.dpi)), "--psm", "6", "hocr"])
-        except OcrError:
+        sheets.append((up, sheet, rows))
+    return VerticalJob(ch, crops, sheets, list(cands))
+
+
+def vertical_from_hocr(job: VerticalJob, hocrs: list) -> list[VText]:
+    """Разбор распознанных картинок vertical_job (hOCR по порядку job.sheets; None — не распознано):
+    у каждого столбика — направление с лучшей уверенностью, подписи граф — к названиям ГОСТ."""
+    ch = job.ch
+    best: dict[int, tuple[float, list]] = {}
+    for (up, _sheet, rows), hocr in zip(job.sheets, hocrs):
+        if not hocr:
             continue
         words = [w for p in parse_hocr(hocr).paragraphs for ln in p.lines for w in ln.words]
         for k, top, r in rows:
@@ -1978,7 +2172,7 @@ def read_vertical(prep: PreparedScan, cands: list[Rect], lang: str, ch: float) -
                 best[k] = (score, [(w, top) for w in mine], up, conf)
     out = []
     for k, (_score, mine, up, conf) in best.items():
-        (bx0, by0, bx1, by1), crop = crops[k]
+        (bx0, by0, bx1, by1), crop = job.crops[k]
         cw, chh = crop.size
         words = sorted((w for w, _ in mine), key=lambda w: w.x0)
         top = mine[0][1]
@@ -1988,12 +2182,48 @@ def read_vertical(prep: PreparedScan, cands: list[Rect], lang: str, ch: float) -
             x0, x1, y0, y1 = v0, v1, chh - 1 - u1, chh - 1 - u0
         else:           # против часовой: (x, y) → (y, cw-1-x)
             x0, x1, y0, y1 = cw - 1 - v1, cw - 1 - v0, u0, u1
+        # рамка слова у Tesseract захватывает соседние штрихи (подпись в соседней графе) — надпись
+        # не выходит за свою графу, иначе в Word она попадала в соседнюю ячейку и шла по буквам
+        x0, x1 = max(0, x0), min(cw, x1)
+        y0, y1 = max(0, y0), min(chh, y1)
+        if job.cands:           # поперёк — по самому столбику (у вырезки поля в треть кегля)
+            c = job.cands[k]
+            x0, x1 = max(x0, c[0] - bx0 - 2), min(x1, c[2] - bx0 + 2)
+            if x1 <= x0:
+                continue
         size = statistics.median([w.y1 - w.y0 for w in words])
         text = " ".join(w.text for w in words)
         if up and conf < 90:
             text = snap_label(text) or text
         out.append(VText(text, bx0 + x0, by0 + y0, bx0 + x1, by0 + y1, min(conf, 100.0), up, size))
-    return out
+    return _side_label_order(out)
+
+
+def _side_label_order(vts: list[VText]) -> list[VText]:
+    """«Инв. № подл.» в боковом штампе одна — в самой нижней графе; выше неё такая же надпись —
+    это «Инв. № дубл.» (буквы «дубл»/«подл» Tesseract путает, а графы одинаковой длины)."""
+    orig = [v for v in vts if v.up and v.text == "Инв. № подл."]
+    if len(orig) < 2:
+        return vts
+    low = max(orig, key=lambda v: v.y1)
+    for v in orig:
+        if v is not low and abs((v.x0 + v.x1) / 2 - (low.x0 + low.x1) / 2) <= 2 * max(v.x1 - v.x0, 1):
+            v.text = "Инв. № дубл."
+    return vts
+
+
+def read_vertical(prep: PreparedScan, cands: list[Rect], lang: str, ch: float) -> list[VText]:
+    """Читает кандидатов в вертикальный текст локальным Tesseract: vertical_job → vertical_from_hocr."""
+    job = vertical_job(prep, cands, ch)
+    if job is None:
+        return []
+    hocrs = []
+    for _up, sheet, _rows in job.sheets:
+        try:
+            hocrs.append(_run_tesseract(_png(sheet), ["-l", lang, "--dpi", str(int(prep.dpi)), "--psm", "6", "hocr"]))
+        except OcrError:
+            hocrs.append(None)
+    return vertical_from_hocr(job, hocrs)
 
 
 # --------------------------------------------------------------------------- рисунки в скане
@@ -2194,11 +2424,17 @@ def _regions_to_cells(regions: list[Rect], prep: PreparedScan, words: list[Word]
     t = max(2, int(prep.dpi / 75))
     out = list(rest)
     for (cx0, cy0, cx1, cy1), rs in groups.items():
-        area = (cx1 - cx0) * (cy1 - cy0)
-        text = sum((w.x1 - w.x0) * (w.y1 - w.y0) for w in words if _text_word(w)
-                   and cx0 < (w.x0 + w.x1) / 2 < cx1 and cy0 < (w.y0 + w.y1) / 2 < cy1
-                   and not any(_inside((w.x0 + w.x1) / 2, (w.y0 + w.y1) / 2, [r]) for r in rs))
-        if text > GRAPHIC_CELL_TEXT * area:
+        txt = [w for w in words if _text_word(w)
+               and cx0 < (w.x0 + w.x1) / 2 < cx1 and cy0 < (w.y0 + w.y1) / 2 < cy1
+               and not any(_inside((w.x0 + w.x1) / 2, (w.y0 + w.y1) / 2, [r]) for r in rs)]
+        # «ячейка» без линии между графами (в строке таблицы её нет, только в шапке): текст соседней
+        # графы слева или справа от эскиза — не часть картинки, граница — по нему
+        px0, px1 = min(r[0] for r in rs), max(r[2] for r in rs)
+        cx0 = max([cx0] + [w.x1 + t for w in txt if w.x1 <= px0 + t])
+        cx1 = min([cx1] + [w.x0 - t for w in txt if w.x0 >= px1 - t])
+        area = max(cx1 - cx0, 1) * (cy1 - cy0)
+        text = sum((w.x1 - w.x0) * (w.y1 - w.y0) for w in txt if cx0 < (w.x0 + w.x1) / 2 < cx1)
+        if cx1 - cx0 < 4 or text > GRAPHIC_CELL_TEXT * area:
             out += rs              # в ячейке и текст: рисунок — только своими кусками
             continue
         ix0, iy0, ix1, iy1 = int(math.ceil(cx0)) + t, int(math.ceil(cy0)) + t, int(cx1) - t, int(cy1) - t
@@ -2215,6 +2451,7 @@ def _regions_to_cells(regions: list[Rect], prep: PreparedScan, words: list[Word]
 
 
 FLOAT_MAX_LINES = 6       # подпись поверх одной строки — не выше стольких строк
+FLOAT_BESIDE_LINES = 2    # строк текста рядом с рисунком — рисунок «за текстом»
 
 
 def floating_graphics(prep: PreparedScan, res: OcrResult, graphics: list[Rect], drawing=None) -> list[Rect]:
@@ -2232,7 +2469,7 @@ def floating_graphics(prep: PreparedScan, res: OcrResult, graphics: list[Rect], 
     _, rest = _cell_groups([g for g in graphics if g != drawing], prep, lh)
     out = []
     for g in rest:
-        crossing = 0
+        crossing = beside = 0
         for ln in lines:
             outside = [w for w in ln.words if _text_word(w)
                        and not _inside((w.x0 + w.x1) / 2, (w.y0 + w.y1) / 2, [g])]
@@ -2242,9 +2479,55 @@ def floating_graphics(prep: PreparedScan, res: OcrResult, graphics: list[Rect], 
             dy = min(y1, g[3]) - max(y0, g[1])
             if dy >= 0.3 * (y1 - y0) and min(x1, g[2]) > max(x0, g[0]):
                 crossing += 1
-        if crossing >= 2 or (crossing == 1 and g[3] - g[1] <= FLOAT_MAX_LINES * lh):
+            # строка текста рядом с рисунком (слева или справа, на его высоте)
+            side = [w for w in outside if sum(c.isalpha() for c in w.text) >= 2
+                    and (w.x0 >= g[2] - 2 or w.x1 <= g[0] + 2)]
+            if len(side) >= 2:
+                sy0, sy1 = min(w.y0 for w in side), max(w.y1 for w in side)
+                if min(sy1, g[3]) - max(sy0, g[1]) >= 0.5 * (sy1 - sy0):
+                    beside += 1
+        # рисунок с текстом сбоку (фото, справа абзац): в потоке pdf2docx ставил его в строку
+        # с одной из строк абзаца, а остальные строки — под ним вперемешку
+        if crossing >= 2 or (crossing == 1 and g[3] - g[1] <= FLOAT_MAX_LINES * lh) or beside >= FLOAT_BESIDE_LINES:
             out.append(g)
     return out
+
+
+PICBOX_NEAR_IN = 0.03     # дюйма: линия у края рисунка — не дальше…
+PICBOX_EXT_IN = 0.05      # …и выходит за его края не больше чем на столько
+
+
+def drop_picture_boxes(prep: PreparedScan, pictures: list[Rect]) -> int:
+    """Края фото, прижатого к рамке листа («СИЛОТЕРМ»: ведро слева у рамки, справа абзац), — не
+    линии таблицы. Три стороны фото — короткие линии ровно по нему, четвёртая — рамка листа: из
+    них pdf2docx строил таблицу во весь лист с непрямоугольной «ячейкой» справа от фото, и абзац
+    там пропадал. Такие края убираются (у отдельного фото в рамке — четыре своих стороны — нет).
+    → число убранных линий."""
+    W, H = prep.img.size
+    near, ext = PICBOX_NEAR_IN * prep.dpi, PICBOX_EXT_IN * prep.dpi
+    drop = set()
+    for p in pictures:
+        x0, y0, x1, y1 = p
+        if (x1 - x0) * (y1 - y0) > 0.3 * W * H:
+            continue
+
+        def hside(y):
+            at = [r for r in prep.h_rules if abs((r[1] + r[3]) / 2 - y) <= near and r[2] >= x0 and r[0] <= x1]
+            return [r for r in at if r[0] >= x0 - ext and r[2] <= x1 + ext], [r for r in at if r[0] < x0 - ext or r[2] > x1 + ext]
+
+        def vside(x):
+            at = [r for r in prep.v_rules if abs((r[0] + r[2]) / 2 - x) <= near and r[3] >= y0 and r[1] <= y1]
+            return [r for r in at if r[1] >= y0 - ext and r[3] <= y1 + ext], [r for r in at if r[1] < y0 - ext or r[3] > y1 + ext]
+        sides = [hside(y0), hside(y1), vside(x0), vside(x1)]
+        own = [k for k, (mine, longer) in enumerate(sides) if mine and not longer]
+        framed = [k for k, (mine, longer) in enumerate(sides) if longer]
+        if len(own) == 3 and len(framed) == 1:
+            for k in own:
+                drop.update(id(r) for r in sides[k][0])
+    if drop:
+        prep.h_rules = [r for r in prep.h_rules if id(r) not in drop]
+        prep.v_rules = [r for r in prep.v_rules if id(r) not in drop]
+    return len(drop)
 
 
 def _overlay_png(img: Image.Image, rect: Rect) -> bytes | None:
@@ -2436,6 +2719,10 @@ def sheet_layout(prep: PreparedScan, res: OcrResult) -> dict | None:
         for ln in p.lines:
             if (ln.bbox[1] + ln.bbox[3]) / 2 > stamp_top:
                 labels += sum(1 for w in snap_stamp_words(ln.words) if w.text in STAMP_LABELS)
+    # графы бокового штампа у низа рамки, прочитанные вторым (вертикальным) проходом: их буквы
+    # из горизонтального текста уже убраны, а графы основной надписи на чертеже часто нечитаемы
+    labels += sum(1 for v in getattr(res, "vertical", ()) or ()
+                  if (v.y0 + v.y1) / 2 > stamp_top and v.x1 <= fx0 + 2 * t and snap_label(v.text, SIDE_LABELS, 0.75))
     if labels < STAMP_MIN_LABELS:
         return None
     # тело — по внутренним кромкам линий рамки и верха штампа: сами линии остаются векторными
@@ -2478,10 +2765,9 @@ def _stamp_word_sure(w: Word, cad: bool) -> bool:
     return False
 
 
-def read_cells(prep: PreparedScan, boxes: list[Rect], lang: str) -> list[list[Word]]:
-    """Графы штампа заново, каждая отдельной строкой: на всём листе Tesseract склеивает номер
-    листа «13» со строкой крупного обозначения рядом и теряет «1». Все графы — одной картинкой,
-    за один вызов. → слова каждой графы (в координатах листа)."""
+def cells_job(prep: PreparedScan, boxes: list[Rect]):
+    """Графы штампа — каждая отдельной строкой одной картинки (для одного вызова Tesseract, psm 6).
+    → (картинка, строки [(графа, верх, кусок)])."""
     gap = int(prep.dpi * 0.15)
     crops = [(b, prep.clean.crop(tuple(int(v) for v in b))) for b in boxes]
     width = max(c.width for _, c in crops) + 2 * gap
@@ -2492,14 +2778,164 @@ def read_cells(prep: PreparedScan, boxes: list[Rect], lang: str) -> list[list[Wo
     sheet = Image.new("L", (width, y), 255)
     for _, top, c in rows:
         sheet.paste(c, (gap, top))
-    hocr = _run_tesseract(_png(sheet), ["-l", lang, "--dpi", str(int(prep.dpi)), "--psm", "6", "hocr"])
-    words = [w for p in parse_hocr(hocr).paragraphs for ln in p.lines for w in ln.words]
+    return sheet, rows
+
+
+def cells_from_hocr(prep: PreparedScan, rows: list, hocr) -> list[list[Word]]:
+    """Слова каждой графы cells_job (в координатах листа)."""
+    gap = int(prep.dpi * 0.15)
+    words = [w for p in parse_hocr(hocr).paragraphs for ln in p.lines for w in ln.words] if hocr else []
     out = []
     for b, top, c in rows:
         dx, dy = int(b[0]) - gap, int(b[1]) - top
         out.append([Word(w.text, w.x0 + dx, w.y0 + dy, w.x1 + dx, w.y1 + dy, w.conf) for w in words
                     if top - gap / 2 <= (w.y0 + w.y1) / 2 <= top + c.height + gap / 2])
     return out
+
+
+def read_cells(prep: PreparedScan, boxes: list[Rect], lang: str) -> list[list[Word]]:
+    """Графы штампа заново, каждая отдельной строкой: на всём листе Tesseract склеивает номер
+    листа «13» со строкой крупного обозначения рядом и теряет «1». Все графы — одной картинкой,
+    за один вызов. → слова каждой графы (в координатах листа)."""
+    sheet, rows = cells_job(prep, boxes)
+    hocr = _run_tesseract(_png(sheet), ["-l", lang, "--dpi", str(int(prep.dpi)), "--psm", "6", "hocr"])
+    return cells_from_hocr(prep, rows, hocr)
+
+
+# --------------------------------------------------------------------------- перечитывание кусков
+
+REREAD_TALL = 1.5        # «слово» выше стольких обычных строк — склейка двух строк соседних граф
+REREAD_MIN_TALL = 1      # таких «слов» в куске не меньше
+REREAD_CONF = 70         # новое чтение куска принимается: уверенность слов не ниже…
+REREAD_GAIN = 2          # …и уверенных слов на столько больше, чем было
+REREAD_MAX_SHARE = 0.25  # кусок больше такой доли листа — это чертёж, не текст графы
+
+
+def _sure_letters(w: Word) -> bool:
+    return _text_word(w) and w.conf >= REREAD_CONF and sum(c.isalpha() for c in w.text) >= 3
+
+
+def reread_boxes(prep: PreparedScan, res: OcrResult) -> list[Rect]:
+    """Куски текста, которые Tesseract прочитал мусором, склеив строки соседних граф таблицы
+    (в строке таблицы нет линий между графами, а строки граф стоят вразбежку): «aa bene рой»
+    высотой в две строки вместо «ходка трубных / проводок через». Такой кусок — графа целиком
+    (столбик слов над и под «мусором») — читается заново отдельно (read_reread): psm 6 на одной
+    графе строки не путает. → прямоугольники кусков, px."""
+    words = [w for p in res.paragraphs for ln in p.lines for w in ln.words]
+    hs = [w.y1 - w.y0 for w in words if _sure_letters(w)]
+    if len(hs) < 10:
+        return []
+    lh = statistics.median(hs)
+    W, H = prep.img.size
+    tall = [w for w in words if (w.y1 - w.y0) > REREAD_TALL * lh and (w.y1 - w.y0) <= VERT_WORD_RATIO * (w.x1 - w.x0)
+            and (w.conf < 60 or not _text_word(w)) and any(c.isalnum() for c in w.text)]
+    boxes: list[list[float]] = []
+    for w in sorted(tall, key=lambda w: (w.y0, w.x0)):
+        for b in boxes:
+            if w.x0 <= b[2] + lh and b[0] <= w.x1 + lh and w.y0 <= b[3] + lh and b[1] <= w.y1 + lh:
+                b[0], b[1], b[2], b[3] = min(b[0], w.x0), min(b[1], w.y0), max(b[2], w.x1), max(b[3], w.y1)
+                b[4] += 1
+                break
+        else:
+            boxes.append([w.x0, w.y0, w.x1, w.y1, 1])
+    # строки листа — кусками по графам (по линиям таблицы и «столбцовым» промежуткам)
+    segs = []
+    for p in res.paragraphs:
+        for ln in p.lines:
+            ws = sorted(ln.words, key=lambda w: w.x0)
+            for ph in (_phrases(ws, lh, prep.v_rules) if ws else []):
+                if all((w.y1 - w.y0) <= 3 * lh for w in ph):
+                    segs.append((min(w.x0 for w in ph), min(w.y0 for w in ph), max(w.x1 for w in ph), max(w.y1 for w in ph)))
+    out = []
+    for b in boxes:
+        if b[4] < REREAD_MIN_TALL:
+            continue
+        # графа над и под «мусором»: куски строк того же столбика, строка за строкой (не через линии)
+        x0, y0, x1, y1 = b[:4]
+        grown = True
+        while grown:
+            grown = False
+            for g in segs:
+                if g[0] >= x0 and g[2] <= x1 and g[1] >= y0 and g[3] <= y1:
+                    continue
+                if g[0] >= x1 or g[2] <= x0 or g[3] < y0 - 1.2 * lh or g[1] > y1 + 1.2 * lh:
+                    continue
+                if any(min(x1, g[2]) <= (r[0] + r[2]) / 2 <= max(x0, g[0]) and r[1] <= max(y0, g[1]) and r[3] >= min(y1, g[3])
+                       for r in prep.v_rules):
+                    continue
+                if any(r[0] <= max(x0, g[0]) and r[2] >= min(x1, g[2])
+                       and min(y1, g[3]) <= (r[1] + r[3]) / 2 <= max(y0, g[1]) for r in prep.h_rules):
+                    continue
+                x0, y0, x1, y1 = min(x0, g[0]), min(y0, g[1]), max(x1, g[2]), max(y1, g[3])
+                grown = True
+        m = 0.25 * lh
+        box = (max(0.0, x0 - m), max(0.0, y0 - m), min(float(W), x1 + m), min(float(H), y1 + m))
+        for k, o in enumerate(out):          # два «мусорных» слова одной графы — один кусок
+            if box[0] < o[2] and o[0] < box[2] and box[1] < o[3] and o[1] < box[3]:
+                out[k] = box = (min(o[0], box[0]), min(o[1], box[1]), max(o[2], box[2]), max(o[3], box[3]))
+                break
+        else:
+            out.append(box)
+    return [b for b in out if (b[2] - b[0]) * (b[3] - b[1]) <= REREAD_MAX_SHARE * W * H]
+
+
+def reread_from_hocr(prep: PreparedScan, rows: list, hocr) -> list[list[Line]]:
+    """Строки каждого куска cells_job (в координатах листа)."""
+    gap = int(prep.dpi * 0.15)
+    got = parse_hocr(hocr) if hocr else OcrResult([], [])
+    out = []
+    for b, top, c in rows:
+        dx, dy = int(b[0]) - gap, int(b[1]) - top
+        lines = []
+        for p in got.paragraphs:
+            for ln in p.lines:
+                if top - gap / 2 <= (ln.bbox[1] + ln.bbox[3]) / 2 <= top + c.height + gap / 2:
+                    lines.append(Line((ln.bbox[0] + dx, ln.bbox[1] + dy, ln.bbox[2] + dx, ln.bbox[3] + dy),
+                                      ln.baseline + dy, ln.x_size,
+                                      [Word(w.text, w.x0 + dx, w.y0 + dy, w.x1 + dx, w.y1 + dy, w.conf) for w in ln.words]))
+        out.append(lines)
+    return out
+
+
+def read_reread(prep: PreparedScan, boxes: list[Rect], lang: str) -> list[list[Line]]:
+    sheet, rows = cells_job(prep, boxes)
+    hocr = _run_tesseract(_png(sheet), ["-l", lang, "--dpi", str(int(prep.dpi)), "--psm", "6", "hocr"])
+    return reread_from_hocr(prep, rows, hocr)
+
+
+def apply_reread(res: OcrResult, boxes: list[Rect], lines: list[list[Line]]) -> int:
+    """Заменяет слова кусков reread_boxes новым чтением, если оно заметно лучше. → число кусков."""
+    hs = [w.y1 - w.y0 for p in res.paragraphs for ln in p.lines for w in ln.words if _sure_letters(w)]
+    lh = statistics.median(hs) if hs else None
+    done = 0
+    for box, new_lines in zip(boxes, lines):
+        new = [w for ln in new_lines for w in ln.words]
+        if not new or lh is None:
+            continue
+
+        def mine(w: Word) -> bool:
+            return box[0] <= (w.x0 + w.x1) / 2 <= box[2] and box[1] <= (w.y0 + w.y1) / 2 <= box[3]
+        old = [w for p in res.paragraphs for ln in p.lines for w in ln.words if mine(w)]
+        conf = sum(w.conf * len(w.text) for w in new) / max(1, sum(len(w.text) for w in new))
+        sure_new, sure_old = sum(map(_sure_letters, new)), sum(map(_sure_letters, old))
+        junk_new = sum(1 for w in new if not _text_word(w) and any(c.isalnum() for c in w.text))
+        junk_old = sum(1 for w in old if not _text_word(w) and any(c.isalnum() for c in w.text))
+        better = sure_new >= sure_old + REREAD_GAIN or (sure_new >= sure_old and junk_new < junk_old)
+        if conf < REREAD_CONF or any((w.y1 - w.y0) > REREAD_TALL * lh for w in new if len(w.text) > 1) or not better:
+            continue
+        first = None
+        for k, p in enumerate(res.paragraphs):
+            for ln in p.lines:
+                kept = [w for w in ln.words if not mine(w)]
+                if len(kept) != len(ln.words):
+                    first = k if first is None else first
+                    ln.words = kept
+            p.lines = [ln for ln in p.lines if ln.words]
+        res.paragraphs.insert(first if first is not None else len(res.paragraphs),
+                              Paragraph(sorted(new_lines, key=lambda ln: ln.bbox[1])))
+        res.paragraphs = [p for p in res.paragraphs if p.lines]
+        done += 1
+    return done
 
 
 _NUMBER = re.compile(r"[\d.,/\-]+")
@@ -2527,17 +2963,12 @@ def margin_scribbles(res: OcrResult, sheet: dict) -> list[Rect]:
     return [r for r in out if r[2] - r[0] >= 3 and r[3] - r[1] >= 3]
 
 
-def stamp_images(res: OcrResult, prep: PreparedScan, sheet: dict, cad: bool,
-                 graphics: list[Rect] = (), reader=None) -> list[Rect]:
-    """Основная надпись листа: что Tesseract прочёл неуверенно (шрифт САПР, подписи, даты от руки),
-    остаётся куском скана — в графе, где такого большинство, картинкой вся графа, иначе только
-    неуверенные слова; названия граф приводятся к своим (snap_stamp_words). → прямоугольники-картинки."""
-    import numpy as np
-    fx0, fy0, fx1, fy1 = sheet["frame"]
-    top = sheet["stamp_top"]
-    W, H = prep.img.size
-    zone = (fx0, top, fx1, float(H))
-    hs = [((r[0], (r[1] + r[3]) / 2, r[2])) for r in prep.h_rules]
+def _stamp_cell_fn(prep: PreparedScan, sheet: dict):
+    """Графа основной надписи по точке: ближайшие линии слева, справа, сверху и снизу (края зоны
+    штампа — если линий нет). → (функция, зона штампа)."""
+    fx0, _fy0, fx1, _fy1 = sheet["frame"]
+    zone = (fx0, sheet["stamp_top"], fx1, float(prep.img.size[1]))
+    hs = [(r[0], (r[1] + r[3]) / 2, r[2]) for r in prep.h_rules]
     vs = [((r[0] + r[2]) / 2, r[1], r[3]) for r in prep.v_rules]
 
     def cell(cx: float, cy: float) -> Rect:
@@ -2546,7 +2977,43 @@ def stamp_images(res: OcrResult, prep: PreparedScan, sheet: dict, cad: bool,
         up = max([y for a, y, b in hs if a - 2 <= cx <= b + 2 and y <= cy], default=zone[1])
         down = min([y for a, y, b in hs if a - 2 <= cx <= b + 2 and y >= cy], default=zone[3])
         return (left, up, right, down)
+    return cell, zone
 
+
+def _number_cell(c: Rect, words: list[Word], t: float) -> bool:
+    """Графа с одним коротким числом (лист, листов) — её стоит перечитать отдельно."""
+    return (bool(words) and all(_NUMBER.fullmatch(w.text) for w in words)
+            and sum(len(w.text) for w in words) <= 4 and c[2] - c[0] > 4 * t and c[3] - c[1] > 4 * t)
+
+
+def stamp_number_boxes(prep: PreparedScan, res: OcrResult) -> list[Rect]:
+    """Графы штампа с номерами — заранее, до сборки листа (браузер: их распознаёт Tesseract.js
+    вместе с повёрнутыми надписями, ответы по тем же графам берёт stamp_images)."""
+    sheet = sheet_layout(prep, res)
+    if sheet is None:
+        return []
+    cell, _zone = _stamp_cell_fn(prep, sheet)
+    fx0, _fy0, fx1, _fy1 = sheet["frame"]
+    t = max(2, int(prep.dpi / 75))
+    cells: dict[Rect, list] = {}
+    for p in res.paragraphs:
+        for ln in p.lines:
+            if (ln.bbox[1] + ln.bbox[3]) / 2 <= sheet["stamp_top"] or not fx0 <= (ln.bbox[0] + ln.bbox[2]) / 2 <= fx1:
+                continue
+            for w in ln.words:
+                cells.setdefault(cell((w.x0 + w.x1) / 2, (w.y0 + w.y1) / 2), []).append(w)
+    return [(c[0] + t, c[1] + t, c[2] - t, c[3] - t) for c, ws in cells.items() if _number_cell(c, ws, t)]
+
+
+def stamp_images(res: OcrResult, prep: PreparedScan, sheet: dict, cad: bool,
+                 graphics: list[Rect] = (), reader=None) -> list[Rect]:
+    """Основная надпись листа: что Tesseract прочёл неуверенно (шрифт САПР, подписи, даты от руки),
+    остаётся куском скана — в графе, где такого большинство, картинкой вся графа, иначе только
+    неуверенные слова; названия граф приводятся к своим (snap_stamp_words). → прямоугольники-картинки."""
+    import numpy as np
+    fx0, fy0, fx1, fy1 = sheet["frame"]
+    top = sheet["stamp_top"]
+    cell, zone = _stamp_cell_fn(prep, sheet)
     cells: dict[Rect, list] = {}
     # рисунки в штампе (подписи, даты от руки) — картинкой всей графы, в которую попали: кусок,
     # задевший соседнюю графу, лёг бы на её линию и линия пропала бы из таблицы
@@ -2555,11 +3022,15 @@ def stamp_images(res: OcrResult, prep: PreparedScan, sheet: dict, cad: bool,
         if not (zone[0] <= (g[0] + g[2]) / 2 <= zone[2] and (g[1] + g[3]) / 2 > top):
             continue
         step = max(4.0, prep.dpi / 30)
-        y = g[1] + step / 2
+        # только часть рисунка в зоне штампа: рисунок, заходящий в штамп сверху, иначе давал
+        # «графы» над штампом — куски чертежа вместе с текстом над ним уходили в картинки
+        y = max(g[1], top + 1) + step / 2
         while y < g[3]:
-            x = g[0] + step / 2
-            while x < g[2]:
-                whole.add(cell(x, y))
+            x = max(g[0], zone[0]) + step / 2
+            while x < min(g[2], zone[2]):
+                c = cell(x, y)
+                if c[1] >= top - 2:
+                    whole.add(c)
                 x += step
             y += step
     for c in whole:
@@ -2581,8 +3052,7 @@ def stamp_images(res: OcrResult, prep: PreparedScan, sheet: dict, cad: bool,
     t = max(2, int(prep.dpi / 75))      # отступ от линий графы
     if reader is not None:
         # номера (лист, листов) — перечитать по графе: короткое число рядом с крупной надписью
-        nums = [c for c, items in cells.items() if items and all(_NUMBER.fullmatch(w.text) for _, w, _ in items)
-                and sum(len(w.text) for _, w, _ in items) <= 4 and c[2] - c[0] > 4 * t and c[3] - c[1] > 4 * t]
+        nums = [c for c, items in cells.items() if _number_cell(c, [w for _, w, _ in items], t)]
         try:
             got = reader([(c[0] + t, c[1] + t, c[2] - t, c[3] - t) for c in nums]) if nums else []
         except Exception:
@@ -2685,6 +3155,52 @@ def is_drawing_sheet(sheet: dict, graphics: list[Rect], res: OcrResult) -> bool:
     t = covered([(w.x0, w.y0, w.x1, w.y1) for p in res.paragraphs for ln in p.lines for w in ln.words
                  if _text_word(w)])
     return (g >= DRAWING_SHARE and t <= DRAWING_TEXT) or (g >= DRAWING_SHARE_SPARSE and t <= DRAWING_TEXT_SPARSE)
+
+
+NOTES_MIN_LINES = 3        # примечания под чертежом — не меньше стольких строк текста подряд
+NOTES_LINE_WORDS = 3       # строка текста — столько уверенно прочитанных слов
+NOTES_UPPER_MIN = 0.25     # чертёж над примечаниями — не ниже такой доли тела листа…
+NOTES_UPPER_GRAPHICS = 0.35  # …рисунки занимают его не меньше этой доли…
+NOTES_UPPER_TEXT = 0.10    # …а текста в нём не больше этой
+
+
+def drawing_over_notes(sheet: dict, graphics: list[Rect], res: OcrResult) -> Rect | None:
+    """Лист-чертёж с примечаниями под ним («1. Размеры А и А1 — расчётные…»): тело не целиком
+    чертёж (текста много), но и не текст — подписи на чертеже («А-А», «Опорные конструкции»,
+    перевёрнутое обозначение) Tesseract читает мусором, а куски рисунка разносили примечания
+    по двум колонкам. Чертёж над примечаниями — одной картинкой. → его прямоугольник или None."""
+    x0, y0, x1, y1 = sheet["body"]
+    bh = y1 - y0
+    lines = [ln for p in res.paragraphs for ln in p.lines
+             if x0 < (ln.bbox[0] + ln.bbox[2]) / 2 < x1 and y0 < (ln.bbox[1] + ln.bbox[3]) / 2 < y1]
+    text = sorted((ln for ln in lines if sum(1 for w in ln.words if _sure_letters(w) and w.conf >= 80) >= NOTES_LINE_WORDS),
+                  key=lambda ln: ln.bbox[1])
+    if len(text) < NOTES_MIN_LINES:
+        return None
+    lh = statistics.median(ln.bbox[3] - ln.bbox[1] for ln in text)
+    # примечания — нижняя группа строк подряд (промежутки не больше полутора строк)
+    top = text[-1].bbox[1]
+    run = 1
+    for a, b in zip(reversed(text[:-1]), reversed(text[1:])):
+        if b.bbox[1] - a.bbox[3] > 1.5 * lh:
+            break
+        top = a.bbox[1]
+        run += 1
+    if run < NOTES_MIN_LINES:
+        return None
+    upper = (x0, y0, x1, top - 0.5 * lh)
+    ua = max((upper[2] - upper[0]) * (upper[3] - upper[1]), 1.0)
+    if upper[3] - upper[1] < NOTES_UPPER_MIN * bh:
+        return None
+
+    def covered(rects) -> float:
+        return sum(max(0.0, min(r[2], upper[2]) - max(r[0], upper[0])) * max(0.0, min(r[3], upper[3]) - max(r[1], upper[1]))
+                   for r in rects) / ua
+    g = covered(graphics)
+    t = covered([(w.x0, w.y0, w.x1, w.y1) for ln in lines for w in ln.words if _text_word(w)])
+    if g < NOTES_UPPER_GRAPHICS or t > NOTES_UPPER_TEXT:
+        return None
+    return upper
 
 
 def add_cell_dashes(res: OcrResult, prep: PreparedScan) -> int:
@@ -2898,11 +3414,17 @@ def drop_unsure_in_marks(res: OcrResult, marks: list[Rect]) -> None:
 
 def apply_hocr(doc: pymupdf.Document, index: int, prep: PreparedScan, hocr: bytes | str,
                combs: dict | None = None, vertical: list[VText] | None = None,
-               stats: dict | None = None, lang: str | None = None) -> int:
+               stats: dict | None = None, lang: str | None = None, reader=None, reread=None,
+               stroke_r: float | None = None) -> int:
     """Заменяет страницу index на собранную из hOCR. Возвращает число слов;
     0 — страница оказалась иллюстрацией и оставлена как есть (картинкой).
-    vertical — повёрнутые надписи (read_vertical)."""
+    vertical — повёрнутые надписи (read_vertical); reread — (куски, их строки): read_reread."""
     res = parse_hocr(hocr)
+    if reread:
+        try:
+            apply_reread(res, *reread)
+        except Exception:
+            log.warning("re-read text not applied", exc_info=True)
     res.vertical = list(vertical or [])
     if res.vertical:
         # «слова» горизонтального прохода поверх повёрнутой надписи — её буквы, прочитанные поперёк
@@ -2913,6 +3435,28 @@ def apply_hocr(doc: pymupdf.Document, index: int, prep: PreparedScan, hocr: byte
                     for v in res.vertical)]
             p.lines = [ln for ln in p.lines if ln.words]
         res.paragraphs = [p for p in res.paragraphs if p.lines]
+    # «слова» высотой во много раз больше ширины — повёрнутая надпись, прочитанная поперёк
+    # (графы бокового штампа, которые второй проход не взял): кегль у них выходил в 60 pt — это
+    # кусок скана, а не горизонтальный текст
+    tall = []
+    for p in res.paragraphs:
+        keep = []
+        for ln in p.lines:
+            stay = []
+            # и «строка» столбиком: буквы повёрнутой надписи Tesseract сложил в строку высотой
+            # 146 pt шириной 10 — её кегль выходил 160 pt
+            column = (ln.bbox[3] - ln.bbox[1]) > VERT_WORD_RATIO * (ln.bbox[2] - ln.bbox[0]) and len(ln.words) >= 2
+            for w in ln.words:
+                if column or ((w.y1 - w.y0) > VERT_WORD_RATIO * (w.x1 - w.x0) and sum(c.isalnum() for c in w.text) >= 2):
+                    if any(c.isalnum() for c in w.text):
+                        tall.append((w.x0, w.y0, w.x1, w.y1))
+                else:
+                    stay.append(w)
+            ln.words = stay
+            if stay:
+                keep.append(ln)
+        p.lines = keep
+    res.paragraphs = [p for p in res.paragraphs if p.lines]
     try:
         put_combs(res, combs or {})
     except Exception:
@@ -2935,6 +3479,8 @@ def apply_hocr(doc: pymupdf.Document, index: int, prep: PreparedScan, hocr: byte
     except Exception:
         log.warning("graphic regions not found", exc_info=True)
         graphics = []
+    graphics += [t for t in tall if not any(v.x0 - 2 <= (t[0] + t[2]) / 2 <= v.x1 + 2
+                                            and v.y0 - 2 <= (t[1] + t[3]) / 2 <= v.y1 + 2 for v in res.vertical)]
     try:
         graphics = photos_to_cells(prep, res, graphics)
     except Exception:
@@ -2947,12 +3493,20 @@ def apply_hocr(doc: pymupdf.Document, index: int, prep: PreparedScan, hocr: byte
         share = sum((g[2] - g[0]) * (g[3] - g[1]) for g in graphics) / float(W * H)
         if share >= GARBLED_PAGE_GRAPHICS and body_garbled(whole, res):
             return 0
-    drawing = None
+    drawing = upper = None
     if sheet is not None and (picture or is_drawing_sheet(sheet, graphics, res) or body_garbled(sheet, res)):
         # лист-чертёж: тело внутри рамки — картинкой скана, штамп и боковой штамп — текстом
         drawing = sheet["body"]
         graphics = [drawing] + [g for g in graphics if _overlap(g, drawing) < 0.5 * (g[2] - g[0]) * (g[3] - g[1])]
-    if drawing is None:
+    elif sheet is not None:
+        # чертёж с примечаниями под ним: чертёж — одной картинкой, примечания — текстом
+        try:
+            upper = drawing_over_notes(sheet, graphics, res)
+        except Exception:
+            log.warning("drawing over notes not checked", exc_info=True)
+        if upper is not None:
+            graphics = [upper] + [g for g in graphics if _overlap(g, upper) < 0.5 * (g[2] - g[0]) * (g[3] - g[1])]
+    if drawing is None and upper is None:
         # эскизы из прямых в ячейках таблиц (лист-чертёж и так целиком картинкой)
         try:
             sketches = sketch_cells(prep, res, sheet["frame"][0] if sheet else 0.11 * prep.img.width)
@@ -2967,8 +3521,9 @@ def apply_hocr(doc: pymupdf.Document, index: int, prep: PreparedScan, hocr: byte
         except Exception:
             log.warning("binding margin not checked", exc_info=True)
         try:
-            reader = (lambda boxes: read_cells(prep, boxes, lang)) if lang else None
-            graphics = stamp_images(res, prep, sheet, drawing is not None, graphics, reader)
+            if reader is None and lang:
+                reader = lambda boxes: read_cells(prep, boxes, lang)      # noqa: E731
+            graphics = stamp_images(res, prep, sheet, drawing is not None or upper is not None, graphics, reader)
         except Exception:
             log.warning("stamp words not checked", exc_info=True)
     if stats is not None:
@@ -2986,30 +3541,48 @@ def apply_hocr(doc: pymupdf.Document, index: int, prep: PreparedScan, hocr: byte
             "sheet": None if sheet is None else {
                 "frame": tuple(v * s for v in sheet["axes"]), "stamp_top": sheet["stamp_top"] * s},
         }
+    try:
+        drop_picture_boxes(prep, [g for g in graphics + list(res.photos) if g != drawing and g != upper])
+    except Exception:
+        log.warning("picture boxes not checked", exc_info=True)
     floats = []
     try:
-        floats = floating_graphics(prep, res, graphics, drawing)
+        # и «фото» Tesseract (иллюстрации вне таблиц): рядом с текстом — тоже «за текстом»
+        area = prep.img.width * prep.img.height
+        photos = [ph for ph in res.photos if 0.004 * area <= (ph[2] - ph[0]) * (ph[3] - ph[1]) <= 0.6 * area]
+        floats = floating_graphics(prep, res, graphics + photos, drawing)
     except Exception:
         log.warning("floating graphics not found", exc_info=True)
     if floats:
         graphics = [g for g in graphics if g not in floats]
+        res.photos = [ph for ph in res.photos if ph not in floats]
         if stats is not None and index in stats:
             s = 72.0 / prep.dpi
             stats[index]["floats"] = [(tuple(v * s for v in r), png) for r in floats
                                       if (png := _overlay_png(prep.img, r))]
     tmp = pymupdf.open()
-    n = build_text_page(tmp, res, prep.img, prep.dpi, prep.h_rules, prep.v_rules, InkAnalyzer(prep.clean, prep.img),
-                        free_rules=prep.free_rules, marks=prep.marks, graphics=graphics, floats=floats)
+    ink = InkAnalyzer(prep.clean, prep.img)
+    ink.fallback_r = stroke_r
+    n = build_text_page(tmp, res, prep.img, prep.dpi, prep.h_rules, prep.v_rules, ink,
+                        free_rules=prep.free_rules, marks=prep.marks, graphics=graphics, floats=floats,
+                        stamp_zone=None if sheet is None else
+                        (sheet["frame"][0], sheet["stamp_top"], sheet["frame"][2], float(prep.img.size[1])))
+    if stats is not None and index in stats:
+        # толщина обычного текста (converter): (по листу, мало строк, по документу при сборке)
+        stats[index]["ink"] = (ink.ref_r, ink.weak, ink.fallback_r)
     doc.insert_pdf(tmp, start_at=index)
     doc.delete_page(index + 1)
     return n
 
 
 def ocr_replace_page(doc: pymupdf.Document, index: int, lang: str, dpi: int | None = None,
-                     geometry: dict | None = None, stats: dict | None = None) -> int:
+                     geometry: dict | None = None, stats: dict | None = None,
+                     stroke_r: float | None = None, src: pymupdf.Page | None = None) -> int:
     """Распознаёт страницу локальным Tesseract и заменяет её. Возвращает число слов.
-    geometry — сюда кладётся ScanGeometry страницы (для текстового слоя PDF: add_text_layer)."""
-    prep = prepare_scan(doc[index], dpi)
+    geometry — сюда кладётся ScanGeometry страницы (для текстового слоя PDF: add_text_layer);
+    stroke_r — толщина обычного текста по документу (InkAnalyzer.fallback_r); src — исходный
+    лист, если doc[index] уже заменён (повторная сборка)."""
+    prep = prepare_scan(src if src is not None else doc[index], dpi)
     if geometry is not None and prep.geometry is not None:
         geometry[index] = prep.geometry
     hocr = _run_tesseract(scan_png(prep), ["-l", lang, "--dpi", str(int(prep.dpi)), "--psm", "3", "hocr"])
@@ -3020,7 +3593,7 @@ def ocr_replace_page(doc: pymupdf.Document, index: int, lang: str, dpi: int | No
                 combs[dash] = "-"
     except Exception:
         combs = {}
-    vertical = []
+    vertical, reread = [], None
     try:
         res = parse_hocr(hocr)
         cands = vertical_candidates(prep, res)
@@ -3028,7 +3601,13 @@ def ocr_replace_page(doc: pymupdf.Document, index: int, lang: str, dpi: int | No
             vertical = read_vertical(prep, cands, lang, _body_char_px(res, prep.dpi))
     except Exception:
         log.warning("vertical text not read", exc_info=True)
-    return apply_hocr(doc, index, prep, hocr, combs, vertical, stats, lang)
+    try:
+        boxes = reread_boxes(prep, parse_hocr(hocr))
+        if boxes:
+            reread = (boxes, read_reread(prep, boxes, lang))
+    except Exception:
+        log.warning("text blocks not re-read", exc_info=True)
+    return apply_hocr(doc, index, prep, hocr, combs, vertical, stats, lang, reread=reread, stroke_r=stroke_r)
 
 
 # --------------------------------------------------------------------------- номера страниц

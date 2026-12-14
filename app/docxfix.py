@@ -888,12 +888,17 @@ def _row_height(tr) -> tuple[float, float]:
     return min_h, content
 
 
+FILLER_MARGIN = 3.0        # pt: пустая строка таблицы, у которой оценка ближе к её высоте, — «заполнитель»
+
+
 def _thin_filler_rows(tbl) -> None:
     """Пустая строка-заполнитель ниже строки шрифта: пустому абзацу — точный интервал по строке,
     иначе строка вырастет до высоты строки шрифта (и лист не поместится)."""
     for tr in tbl.findall(w("tr")):
         min_h, content = _row_height(tr)
-        if min_h <= 0 or content <= min_h + 0.5:
+        # и «впритык» (12,6 при высоте 12,7): пустой абзац в LibreOffice/Word выше оценки
+        # (шрифт по умолчанию, интервал 1,15) — строка вырастала, и лист уходил на вторую страницу
+        if min_h <= 0 or content <= min_h - FILLER_MARGIN:
             continue
         if any((t.text or "").strip() for t in tr.iter(w("t"))):
             continue
@@ -907,8 +912,10 @@ def _thin_filler_rows(tbl) -> None:
                     sp = etree.Element(w("spacing"))
                     _insert(ppr, sp, _PPR_AFTER_TABS[_PPR_AFTER_TABS.index("w:spacing") + 1:])
                 n = max(1, len(tc.findall(w("p"))))
-                for k, v in (("before", "0"), ("after", "0"),
-                             ("line", str(max(20, int((min_h - 0.5) * 20 / n)))), ("lineRule", "exact")):
+                # высоту строки держит trHeight: абзацу хватит 1 pt — тогда строку можно и ужать,
+                # если лист не помещается (_shrink_last_rows ужимает только до содержимого)
+                line = 20 if tr.find(f"{w('trPr')}/{w('trHeight')}") is not None else max(20, int((min_h - 0.5) * 20 / n))
+                for k, v in (("before", "0"), ("after", "0"), ("line", str(line)), ("lineRule", "exact")):
                     sp.set(w(k), v)
 
 

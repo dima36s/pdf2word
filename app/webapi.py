@@ -82,8 +82,16 @@ def prepare(key: str, page: int) -> bytes:
     return _sessions[key].prepare_ocr(int(page))
 
 
-def apply(key: str, page: int, hocr: str) -> bool:
-    _sessions[key].apply_ocr(int(page), hocr)
+def apply(key: str, page: int, hocr: str) -> dict:
+    """Собрать страницу из hOCR. jobs — картинки для второго прохода Tesseract.js (psm 6, dpi):
+    повёрнутые надписи и номера в штампе; их hOCR — в apply_more. Пусто — страница готова."""
+    conv = _sessions[key]
+    dpi = int(conv._prepared[int(page)].dpi) if int(page) in conv._prepared else 300
+    return {"jobs": conv.apply_ocr(int(page), hocr), "dpi": dpi}
+
+
+def apply_more(key: str, page: int, hocrs: list) -> bool:
+    _sessions[key].apply_ocr_more(int(page), list(hocrs))
     return True
 
 

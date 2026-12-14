@@ -246,12 +246,35 @@
         setP(base, `Распознаю текст: страница ${page + 1}`);
         const png = await rpc("prepare", { key: item.key, page });
         try {
+          let second = false;
           const w = await ocrWorker(lang, (m) => {
+            if (second) return;
             if (m.status === "recognizing text") setP(base + span * 0.2 + span * 0.8 * m.progress, `Распознаю текст: страница ${page + 1}`);
             else if (/loading|initializ/i.test(m.status)) setP(base, "Загружаю модуль распознавания…");
           });
           const r = await w.recognize(new Blob([png], { type: "image/png" }), {}, { hocr: true, text: false });
-          await rpc("apply", { key: item.key, page, hocr: r.data.hocr });
+          const more = await rpc("apply", { key: item.key, page, hocr: r.data.hocr });
+          if (more && more.jobs && more.jobs.length) {
+            // второй проход: повёрнутые надписи (боковой штамп) и номера в штампе — по строкам
+            setP(base + span * 0.95, `Распознаю повёрнутый текст: страница ${page + 1}`);
+            const hocrs = [];
+            second = true;
+            await w.setParameters({ tessedit_pageseg_mode: "6", user_defined_dpi: String(more.dpi || 300) });
+            try {
+              for (const job of more.jobs) {
+                try {
+                  const rr = await w.recognize(new Blob([job], { type: "image/png" }), {}, { hocr: true, text: false });
+                  hocrs.push(rr.data.hocr);
+                } catch (err) {
+                  console.warn("OCR (second pass) failed", err);
+                  hocrs.push(null);
+                }
+              }
+            } finally {
+              await w.setParameters({ tessedit_pageseg_mode: "3", user_defined_dpi: "300" });
+            }
+            await rpc("apply_more", { key: item.key, page, hocrs });
+          }
         } catch (err) {
           console.warn("OCR failed", err);
           await rpc("skip", { key: item.key, page });
